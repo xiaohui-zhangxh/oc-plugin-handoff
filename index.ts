@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { createHash } from "node:crypto"
 import { access, readFile } from "node:fs/promises"
 import { basename, resolve } from "node:path"
-import { Handoff, type ForkResult, type HandoffGraph, type HandoffKind, type HandoffNode, type HandoffStatus, type StageWindowInput, type StageWindowResult, type SubagentList, type WindowGroup } from "./rpc"
+import { Handoff, type CandidatesResult, type ForkResult, type HandoffGraph, type HandoffKind, type HandoffNode, type HandoffStatus, type LinkResult, type StageWindowInput, type StageWindowResult, type SubagentList, type UnlinkResult, type WindowGroup } from "./rpc"
 
 const KEYS = ["goal", "state", "done", "todo", "branch", "worktree", "acceptance", "forbidden", "next"] as const
 
@@ -155,6 +155,23 @@ function statusOf(info: SessionInfo): HandoffStatus {
   return "idle"
 }
 
+// A session waiting on a running subagent is idle itself, but the user still sees the work as in
+// progress. Propagate a running descendant up its parentID chain so the handoff card stays blue.
+function runningSessions(map: Map<string, SessionInfo>): Set<string> {
+  const running = new Set<string>()
+  for (const info of map.values()) if (statusOf(info) === "running") running.add(info.id)
+  for (const id of [...running]) {
+    let cursor = map.get(id)
+    const seen = new Set<string>()
+    while (cursor?.parentID && !seen.has(cursor.parentID)) {
+      running.add(cursor.parentID)
+      seen.add(cursor.parentID)
+      cursor = map.get(cursor.parentID)
+    }
+  }
+  return running
+}
+
 function titleOf(info: SessionInfo): string {
   return info.title?.trim() || info.agent || info.id
 }
@@ -262,6 +279,8 @@ async function buildGraph(ctx: Plugin.Context, sessionID: string): Promise<Hando
     rootID = parent.id
   }
 
+  const running = runningSessions(map)
+
   const children = new Map<string, SessionInfo[]>()
   const subagentCounts = new Map<string, number>()
   for (const info of map.values()) {
@@ -297,6 +316,7 @@ async function buildGraph(ctx: Plugin.Context, sessionID: string): Promise<Hando
 
     const info = map.get(id)
     const meta = info ? metaOf(info) : {}
+    const idleAt = info ? millis(info.time?.idle) : 0
     nodes.push({
       id,
       ...(meta.parent ? { parentID: meta.parent } : {}),
@@ -305,7 +325,8 @@ async function buildGraph(ctx: Plugin.Context, sessionID: string): Promise<Hando
       ...(info?.location?.directory ? { directory: info.location.directory } : {}),
       created: info ? created(info) : 0,
       ...(info ? { updated: updated(info) } : {}),
-      status: info ? statusOf(info) : "deleted",
+      ...(idleAt > 0 ? { idle: idleAt } : {}),
+      status: info ? (running.has(info.id) ? "running" : statusOf(info)) : "deleted",
       subagentCount: subagentCounts.get(id) ?? 0,
       ...(info ? {} : { missing: true }),
       ...(meta.kind ? { kind: meta.kind } : {}),
@@ -432,7 +453,84 @@ async function claimWindowGroup(ctx: Plugin.Context): Promise<WindowGroup> {
   }
 }
 
-async function buildSubagents(ctx: Plugin.Context, sessionID: string, limit: number): Promise<SubagentList> {  const map = new Map<string, SessionInfo>()
+async function buildCandidates(ctx: Plugin.Context, sessionID: string): Promise<CandidatesResult> {
+  const current = (await ctx.session.get({ sessionID }).catch(() => undefined)) as SessionInfo | undefined
+  if (!current) return { rows: [] }
+
+  let map: Map<string, SessionInfo>
+  try {
+    map = await collectSessions(ctx)
+  } catch {
+    map = new Map()
+  }
+  map.set(current.id, current)
+
+  const rows = [...map.values()]
+    .filter((info) => !info.parentID && info.id !== sessionID)
+    .sort((left, right) => updated(right) - updated(left) || titleOf(left).localeCompare(titleOf(right)))
+    .slice(0, 200)
+    .map((info) => ({
+      id: info.id,
+      title: titleOf(info),
+      ...(info.agent ? { agent: info.agent } : {}),
+      ...(info.location?.directory ? { directory: info.location.directory } : {}),
+      ...(updated(info) > 0 ? { updated: updated(info) } : {}),
+    }))
+
+  const parent = metaOf(current).parent
+  return { rows, ...(parent ? { parent } : {}) }
+}
+
+async function buildLink(ctx: Plugin.Context, sessionID: string, parentID: string): Promise<LinkResult> {
+  const child = (await ctx.session.get({ sessionID }).catch(() => undefined)) as SessionInfo | undefined
+  if (!child) return { ok: false, error: `找不到会话 ${sessionID}` }
+  if (child.parentID) return { ok: false, error: "子代理会话不能作为交棒节点" }
+
+  const parent = (await ctx.session.get({ sessionID: parentID }).catch(() => undefined)) as SessionInfo | undefined
+  if (!parent) return { ok: false, error: `找不到上游会话 ${parentID}` }
+  if (parent.parentID) return { ok: false, error: "不能关联到子代理会话" }
+  if (child.id === parent.id) return { ok: false, error: "不能关联到自身" }
+
+  const seen = new Set<string>()
+  let cursor: SessionInfo | undefined = parent
+  while (cursor) {
+    if (cursor.id === child.id) return { ok: false, error: "关联会形成循环" }
+    if (seen.has(cursor.id)) break
+    seen.add(cursor.id)
+    const next = metaOf(cursor).parent
+    if (!next) break
+    cursor = (await ctx.session.get({ sessionID: next }).catch(() => undefined)) as SessionInfo | undefined
+  }
+
+  const metadata = {
+    ...(child.metadata ?? {}),
+    handoff: { parent: parentID, kind: "handoff" as HandoffKind, at: Date.now() },
+  }
+  try {
+    await ctx.session.update({ sessionID: child.id, metadata })
+  } catch (error) {
+    return { ok: false, error: errorText(error) }
+  }
+  return { ok: true }
+}
+
+async function buildUnlink(ctx: Plugin.Context, sessionID: string): Promise<UnlinkResult> {
+  const info = (await ctx.session.get({ sessionID }).catch(() => undefined)) as SessionInfo | undefined
+  if (!info) return { ok: false, error: `找不到会话 ${sessionID}` }
+  if (!info.metadata?.handoff) return { ok: true }
+
+  const metadata = { ...info.metadata }
+  delete metadata.handoff
+  try {
+    await ctx.session.update({ sessionID: info.id, metadata })
+  } catch (error) {
+    return { ok: false, error: errorText(error) }
+  }
+  return { ok: true }
+}
+
+async function buildSubagents(ctx: Plugin.Context, sessionID: string, limit: number): Promise<SubagentList> {
+  const map = new Map<string, SessionInfo>()
   let cursor: string | undefined
   for (let page = 0; page < MAX_PAGES && map.size < MAX_SUBAGENTS; page++) {
     const response = await listSessions(ctx, {
@@ -447,18 +545,22 @@ async function buildSubagents(ctx: Plugin.Context, sessionID: string, limit: num
   }
 
   const sorted = [...map.values()].sort((left, right) => {
-    const rank = (info: SessionInfo) => (statusOf(info) === "running" ? 0 : 1)
-    return rank(left) - rank(right) || updated(right) - updated(left)
+    const leftCreated = created(left) || updated(left)
+    const rightCreated = created(right) || updated(right)
+    return leftCreated - rightCreated || left.id.localeCompare(right.id)
   })
+
+  const running = runningSessions(map)
 
   return {
     rows: sorted.slice(0, limit).map((info) => {
-      const status = statusOf(info)
+      const status = running.has(info.id) ? "running" : statusOf(info)
       return {
         id: info.id,
         title: titleOf(info),
         ...(info.agent ? { agent: info.agent } : {}),
         status: status === "deleted" ? "idle" : status,
+        created: created(info),
         ...(updated(info) > 0 ? { updated: updated(info) } : {}),
       }
     }),
@@ -494,6 +596,22 @@ export default Plugin.define({
         return stageWindowGroup(ctx, { server, sessions, ...(focus ? { focus } : {}) })
       },
       claimWindow: async () => claimWindowGroup(ctx),
+      candidates: async (input) => {
+        const { sessionID } = input as { sessionID?: string }
+        if (!sessionID) return { rows: [] }
+        return buildCandidates(ctx, sessionID)
+      },
+      link: async (input) => {
+        const { sessionID, parentID } = input as { sessionID?: string; parentID?: string }
+        if (!sessionID) return { ok: false, error: "缺少 sessionID" }
+        if (!parentID) return { ok: false, error: "缺少 parentID" }
+        return buildLink(ctx, sessionID, parentID)
+      },
+      unlink: async (input) => {
+        const { sessionID } = input as { sessionID?: string }
+        if (!sessionID) return { ok: false, error: "缺少 sessionID" }
+        return buildUnlink(ctx, sessionID)
+      },
     })
 
     await ctx.tool.transform((editor) => {

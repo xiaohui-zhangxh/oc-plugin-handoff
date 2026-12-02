@@ -1,9 +1,11 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
-import { Command, MenuItem, Panel, Plugin, type MountedSession, type PanelTab } from "@opencode/plugin/gui"
-import { Handoff, type ForkResult, type HandoffGraph, type HandoffNode, type StageWindowResult, type SubagentList, type SubagentRow, type WindowGroup } from "../rpc"
+import { Command, LinkHandler, MenuItem, Panel, Plugin, Slot, type MountedSession, type PanelTab, type SessionScreen } from "@opencode/plugin/gui"
+import { Handoff, type CandidatesResult, type ForkResult, type HandoffGraph, type HandoffNode, type HandoffStatus, type LinkResult, type StageWindowResult, type SubagentList, type SubagentRow, type UnlinkResult, type WindowGroup } from "../rpc"
 import { childrenOf, defaultExpanded, visibleRows, type TreeRow } from "./view"
 
 const PANEL = "tree"
+const LINK_PREFIX = "handoff://session/"
+const [handoffRevision, setHandoffRevision] = createSignal(0)
 const LINE = "rgba(128,128,128,.28)"
 const DOTTED = "rgba(128,128,128,.4)"
 const ACCENT = "#3b82f6"
@@ -19,6 +21,17 @@ const BUTTON =
   "border:0;border-radius:4px;padding:2px 6px;font-size:10px;cursor:pointer;color:inherit;background:rgba(128,128,128,.12)"
 
 const STATUSES = ["running", "idle", "failed", "deleted"] as const
+
+const GROUP_COLORS = ["#3b82f6", "#f59e0b", "#22c55e", "#a855f7", "#ec4899", "#06b6d4", "#f97316", "#84cc16"]
+
+function groupColor(id: string): string {
+  let hash = 2166136261
+  for (let index = 0; index < id.length; index++) {
+    hash = (hash ^ id.charCodeAt(index)) >>> 0
+    hash = Math.imul(hash, 16777619) >>> 0
+  }
+  return GROUP_COLORS[hash % GROUP_COLORS.length]
+}
 
 function tail(path?: string): string {
   if (!path) return ""
@@ -53,6 +66,15 @@ export default Plugin.define({
       current: "current",
       currentSession: "Current session",
       sessions: "sessions",
+      link: "Link handoff",
+      "link.hint": "Link to an upstream session",
+      "link.title": "Choose the upstream session",
+      "link.search": "Search session title or directory",
+      "link.clear": "Remove handoff link",
+      "link.linked": "Linked to {{title}}",
+      "link.unlinked": "Handoff link removed",
+      "link.failed": "Could not link the session",
+      "link.empty": "No sessions to link",
       "window.gather": "Gather in new window",
       "window.preparing": "Preparing…",
       "window.ready": "Ready for a new window",
@@ -81,6 +103,20 @@ export default Plugin.define({
       "fork.error": "Could not create the session",
       "fork.promptFailed": "Session created, but the prompt failed",
       cancel: "Cancel",
+      "menu.copyTitle": "Copy session title",
+      "menu.copyID": "Copy session ID",
+      "menu.title": "Session actions",
+      "menu.search": "Search actions",
+      "menu.failed": "Could not open session actions",
+      "menu.reference": "Reference in prompt",
+      "menu.referenced": "Session referenced",
+      "menu.fork": "Start a child session",
+      "menu.copied": "Copied",
+      "menu.copyFailed": "Could not copy",
+      "menu.referenceFailed": "Could not reference the session",
+      "menu.hint": "Right-click for more actions",
+      "drag.hint": "Drag a session into the prompt to reference it",
+      "lastReply": "Last reply",
       missing: "Session deleted",
       deleted: "deleted",
       truncated: "Tree truncated.",
@@ -106,6 +142,15 @@ export default Plugin.define({
       current: "当前",
       currentSession: "当前会话",
       sessions: "个会话",
+      link: "关联交棒",
+      "link.hint": "关联到上游会话",
+      "link.title": "选择上游会话",
+      "link.search": "搜索会话标题或目录",
+      "link.clear": "解除交棒关系",
+      "link.linked": "已关联到 {{title}}",
+      "link.unlinked": "已解除交棒关系",
+      "link.failed": "关联会话失败",
+      "link.empty": "没有可关联的会话",
       "window.gather": "整理到新窗口",
       "window.preparing": "准备中…",
       "window.ready": "已准备到新窗口",
@@ -134,6 +179,20 @@ export default Plugin.define({
       "fork.error": "创建会话失败",
       "fork.promptFailed": "会话已创建，但提示词发送失败",
       cancel: "取消",
+      "menu.copyTitle": "复制会话标题",
+      "menu.copyID": "复制会话编号",
+      "menu.title": "会话操作",
+      "menu.search": "搜索操作",
+      "menu.failed": "打开会话操作失败",
+      "menu.reference": "引用到输入框",
+      "menu.referenced": "已引用会话",
+      "menu.fork": "新建子会话",
+      "menu.copied": "已复制",
+      "menu.copyFailed": "复制失败",
+      "menu.referenceFailed": "引用会话失败",
+      "menu.hint": "右键更多操作",
+      "drag.hint": "拖动会话到输入框可引用",
+      "lastReply": "最后回复",
       missing: "会话已删除",
       deleted: "已删除",
       truncated: "树已截断。",
@@ -246,7 +305,7 @@ export default Plugin.define({
       })()
     })
 
-    const TreeBody = (props: { session: MountedSession }) => {
+    const TreeBody = (props: { session: MountedSession; screen: SessionScreen }) => {
       const [view, setView] = createSignal<HandoffGraph>()
       const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set<string>())
       const [error, setError] = createSignal<string>()
@@ -255,6 +314,7 @@ export default Plugin.define({
       const [focused, setFocused] = createSignal<string>()
       const [hovered, setHovered] = createSignal<string>()
       const [now, setNow] = createSignal(Date.now())
+      const [dragging, setDragging] = createSignal<string>()
 
       const [subagents, setSubagents] = createSignal<Record<string, SubagentList>>({})
       const [subagentOpen, setSubagentOpen] = createSignal<ReadonlySet<string>>(new Set<string>())
@@ -267,6 +327,8 @@ export default Plugin.define({
       const requests = new Map<string, number>()
       let rowCacheGraph: HandoffGraph | undefined
       let scroller: HTMLDivElement | undefined
+      let dragNode: HandoffNode | undefined
+      let dragBlocked = false
       let alive = true
       let generation = 0
       let viewFor = ""
@@ -321,6 +383,45 @@ export default Plugin.define({
 
       const currentDirectory = () => currentNode()?.directory
 
+      // The server's graph is a snapshot. The app's session data knows the live runner state and
+      // which subagents are still running, so prefer it and keep the dot moving without a refresh.
+      // Only upgrade a snapshot; a running card must never be downgraded because the client data
+      // has not synced a child yet.
+      const liveStatus = (node: HandoffNode): HandoffStatus => {
+        if (node.missing) return "deleted"
+        const data = props.session.server.data.session
+        if (data.status(node.id) === "running") return "running"
+        if (data.family(node.id).some((id) => data.status(id) === "running")) return "running"
+        if (data.active().some((id) => id !== node.id && data.root(id) === node.id)) return "running"
+        return node.status
+      }
+
+      const liveSubagentStatus = (row: SubagentRow): SubagentRow["status"] => {
+        if (row.status === "failed") return "failed"
+        return props.session.server.data.session.status(row.id) === "running" ? "running" : row.status
+      }
+
+      // Mark the routed tab with a 3px top edge, and every other tab in the handoff tree with
+      // the same color at 1px. The tab DOM exposes its session id in the link's href, so one
+      // generated rule per related session covers tabs opened after this graph loaded.
+      const tabGroupCss = createMemo(() => {
+        const graph = view()
+        if (!graph || graph.nodes.length === 0) return ""
+        const color = groupColor(graph.rootID)
+        const active = ctx.tabs.list().find((tab) => tab.active)?.session?.id
+        const current = active && graph.nodes.some((node) => node.id === active) ? active : graph.currentID
+        const rules = graph.nodes
+          .filter((node) => !node.missing && node.id !== current)
+          .map(
+            (node) =>
+              `[data-slot="titlebar-tab-item"]:has(a[data-slot="tab-link"][href$="/session/${node.id}"]) { box-shadow: inset 0 1px 0 0 ${color}; }`,
+          )
+        rules.push(
+          `[data-slot="titlebar-tab-item"]:has(a[data-slot="tab-link"][href$="/session/${current}"]) { box-shadow: inset 0 3px 0 0 ${color}; }`,
+        )
+        return rules.join("\n")
+      })
+
       const scrollCurrent = (smooth: boolean) => {
         const id = view()?.currentID
         if (!id || !scroller) return
@@ -343,6 +444,135 @@ export default Plugin.define({
       const openNode = (node: HandoffNode) => {
         if (node.missing) return
         openSession(node.id)
+      }
+
+      const copyNode = async (value: string) => {
+        try {
+          await ctx.system.copy(value)
+          ctx.toast.show({ title: ctx.t("menu.copied"), variant: "success" })
+        } catch (cause) {
+          ctx.toast.show({
+            title: ctx.t("menu.copyFailed"),
+            description: cause instanceof Error ? cause.message : String(cause),
+            variant: "error",
+          })
+        }
+      }
+
+      // A session reference travels as an attached note: the composer shows a chip, and the model reads
+      // the subject as "The user referenced …". The app has no API to insert an @ mention as parsed text.
+      // Target the routed composer the user can see; the panel's owning screen can be a different,
+      // hidden session when the side panel stays open across tabs.
+      const referenceComposer = () => {
+        const active = ctx.screen.current()?.composer
+        if (active?.quotable()) return active
+        const owned = props.screen.composer
+        if (owned.quotable()) return owned
+        return undefined
+      }
+
+      const referenceNode = (node: HandoffNode) => {
+        if (node.missing) return
+        const composer = referenceComposer()
+        if (!composer) {
+          ctx.toast.show({ title: ctx.t("menu.referenceFailed"), variant: "error" })
+          return
+        }
+        const serverID = props.session.server.id
+        try {
+          composer.attach({
+            type: "note",
+            origin: ctx.id,
+            commentID: `handoff:${node.id}:${Date.now().toString(36)}`,
+            label: node.title,
+            title: node.title,
+            subtitle: ctx.t("title"),
+            icon: "status",
+            subject: `the session "${node.title}" (${node.id})${node.directory ? ` in ${node.directory}` : ""}`,
+            comment: "",
+            href: `${LINK_PREFIX}${encodeURIComponent(serverID)}/${encodeURIComponent(node.id)}`,
+          })
+          composer.focus()
+          ctx.toast.show({ title: ctx.t("menu.referenced"), variant: "success" })
+        } catch (cause) {
+          ctx.toast.show({
+            title: ctx.t("menu.referenceFailed"),
+            description: cause instanceof Error ? cause.message : String(cause),
+            variant: "error",
+          })
+        }
+      }
+
+      const onDragStart = (event: DragEvent, node: HandoffNode) => {
+        if (dragBlocked || node.missing) {
+          event.preventDefault()
+          return
+        }
+        dragNode = node
+        setDragging(node.id)
+        if (!event.dataTransfer) return
+        event.dataTransfer.effectAllowed = "copy"
+        event.dataTransfer.setData("text/plain", `@${node.title}`)
+      }
+
+      const clearDrag = () => {
+        dragNode = undefined
+        setDragging(undefined)
+      }
+
+      const onDocumentDragOver = (event: DragEvent) => {
+        if (!dragNode) return
+        event.preventDefault()
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "copy"
+      }
+
+      const onDocumentDrop = (event: DragEvent) => {
+        const node = dragNode
+        if (!node) return
+        clearDrag()
+        event.preventDefault()
+        event.stopPropagation()
+        referenceNode(node)
+      }
+
+      document.addEventListener("dragover", onDocumentDragOver, true)
+      document.addEventListener("drop", onDocumentDrop, true)
+      document.addEventListener("dragend", clearDrag, true)
+      onCleanup(() => {
+        document.removeEventListener("dragover", onDocumentDragOver, true)
+        document.removeEventListener("drop", onDocumentDrop, true)
+        document.removeEventListener("dragend", clearDrag, true)
+      })
+
+      const openActions = async (event: MouseEvent, node: HandoffNode) => {
+        event.preventDefault()
+        event.stopPropagation()
+        try {
+          const choice = await ctx.dialogs.select<string>({
+            title: `${ctx.t("menu.title")} · ${node.title}`,
+            placeholder: ctx.t("menu.search"),
+            options: [
+              { title: ctx.t("menu.copyTitle"), value: "copy-title" },
+              { title: ctx.t("menu.copyID"), value: "copy-id", description: node.id },
+              ...(node.missing
+                ? []
+                : [
+                    { title: ctx.t("menu.reference"), value: "reference" },
+                    { title: ctx.t("menu.fork"), value: "fork", description: ctx.t("fork.hint") },
+                  ]),
+            ],
+          })
+          if (choice === "copy-title") await copyNode(node.title)
+          else if (choice === "copy-id") await copyNode(node.id)
+          else if (choice === "reference") referenceNode(node)
+          else if (choice === "fork") openFork(node)
+        } catch (cause) {
+          ctx.toast.show({
+            title: ctx.t("menu.failed"),
+            description: cause instanceof Error ? cause.message : String(cause),
+            variant: "error",
+          })
+        }
       }
 
       const newWindowKey = () => (ctx.desktop?.os === "macos" ? "⌘⇧N" : "Ctrl+Shift+N")
@@ -619,6 +849,7 @@ export default Plugin.define({
 
       createEffect(() => {
         const sessionID = props.session.id
+        handoffRevision()
         if (!sessionID || ctx.layout.state(key, props.session) !== "visible") return
         if (viewFor !== sessionID) {
           viewFor = sessionID
@@ -654,30 +885,35 @@ export default Plugin.define({
         const parts = [node.title]
         if (node.agent) parts.push(`agent: ${node.agent}`)
         if (node.directory) parts.push(node.directory)
-        if (node.updated) parts.push(new Date(node.updated).toLocaleString())
-        parts.push(statusLabel(node.status))
+        if (node.idle) parts.push(`${ctx.t("lastReply")} ${new Date(node.idle).toLocaleString()}`)
+        else if (node.updated) parts.push(new Date(node.updated).toLocaleString())
+        parts.push(statusLabel(liveStatus(node)))
         if (node.kind) parts.push(node.kind)
         parts.push(node.id)
         return parts.filter(Boolean).join("\n")
       }
 
-      const renderSubagent = (row: SubagentRow) => (
-        <div
-          onClick={(event) => {
-            event.stopPropagation()
-            openSession(row.id)
-          }}
-          style="display:flex;align-items:center;gap:6px;padding:2px 0;cursor:pointer;font-size:10px"
-        >
-          <span
-            style={`flex:0 0 auto;width:6px;height:6px;border-radius:50%;background:${COLORS[row.status] ?? COLORS.idle}`}
-          />
-          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">{row.title}</span>
-          <span style="opacity:.5;white-space:nowrap">
-            {[row.agent, ago(row.updated)].filter(Boolean).join(" · ")}
-          </span>
-        </div>
-      )
+      const renderSubagent = (row: SubagentRow) => {
+        const status = liveSubagentStatus(row)
+        return (
+          <div
+            onClick={(event) => {
+              event.stopPropagation()
+              openSession(row.id)
+            }}
+            style="display:flex;align-items:center;gap:6px;padding:2px 0;cursor:pointer;font-size:10px"
+          >
+            <span
+              class={status === "running" ? "handoff-status-pulse" : undefined}
+              style={`flex:0 0 auto;width:6px;height:6px;border-radius:50%;background:${COLORS[status] ?? COLORS.idle}`}
+            />
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">{row.title}</span>
+            <span style="opacity:.5;white-space:nowrap">
+              {[row.agent, ago(row.created || row.updated)].filter(Boolean).join(" · ")}
+            </span>
+          </div>
+        )
+      }
 
       const renderSubagents = (node: HandoffNode) => {
         const list = () => subagents()[node.id]
@@ -768,9 +1004,10 @@ export default Plugin.define({
         const isExpanded = () => expanded().has(node.id)
         const isCurrent = () => node.id === view()?.currentID
         const isMissing = () => node.missing === true
+        const status = () => liveStatus(node)
         const directory = () => tail(node.directory)
         const foreign = () => Boolean(node.directory && currentDirectory() && node.directory !== currentDirectory())
-        const inline = () => [node.agent, ago(node.updated)].filter(Boolean).join(" · ")
+        const inline = () => [node.agent, ago(node.idle || node.updated)].filter(Boolean).join(" · ")
         const hasMeta = () => Boolean(inline() || directory() || node.subagentCount > 0)
         const subagentsOpen = () => subagentOpen().has(node.id)
 
@@ -786,6 +1023,13 @@ export default Plugin.define({
             tabIndex={0}
             title={tooltip(node)}
             onClick={() => openNode(node)}
+            onContextMenu={(event) => void openActions(event, node)}
+            draggable={!isMissing()}
+            onDragStart={(event) => onDragStart(event, node)}
+            onDragEnd={clearDrag}
+            onPointerDown={(event) => {
+              dragBlocked = event.target instanceof Element && Boolean(event.target.closest("button"))
+            }}
             onKeyDown={(event) => onKey(event, row)}
             onMouseEnter={() => setHovered(node.id)}
             onMouseLeave={() => setHovered((id) => (id === node.id ? undefined : id))}
@@ -795,7 +1039,7 @@ export default Plugin.define({
               row.depth * 14 + 22
             }px;border-radius:4px;background:${isCurrent() ? "rgba(59,130,246,.08)" : "transparent"};cursor:${
               isMissing() ? "default" : "pointer"
-            };opacity:${isMissing() ? 0.5 : 1};outline:${
+            };opacity:${isMissing() ? 0.5 : dragging() === node.id ? 0.65 : 1};outline:${
               focused() === node.id ? `2px solid ${ACCENT}` : "none"
             };outline-offset:-2px`}
           >
@@ -849,10 +1093,11 @@ export default Plugin.define({
             </div>
 
             <span
-              title={statusHint(node.status)}
+              title={statusHint(status())}
+              class={status() === "running" ? "handoff-status-pulse" : undefined}
               style={`flex:0 0 auto;width:7px;height:7px;margin-top:5px;border-radius:50%;background:${
-                COLORS[node.status] ?? COLORS.idle
-              };${node.status === "running" ? `box-shadow:0 0 0 3px rgba(59,130,246,.15);` : ""}`}
+                COLORS[status()] ?? COLORS.idle
+              }`}
             />
 
             <div style="min-width:0;flex:1">
@@ -929,6 +1174,17 @@ export default Plugin.define({
 
       return (
         <div style="display:flex;flex-direction:column;height:100%;min-height:0;font-size:12px">
+          <style>{`
+            @keyframes handoff-status-pulse {
+              0% { box-shadow: 0 0 0 0 rgba(59,130,246,.55); }
+              70% { box-shadow: 0 0 0 6px rgba(59,130,246,0); }
+              100% { box-shadow: 0 0 0 0 rgba(59,130,246,0); }
+            }
+            .handoff-status-pulse { animation: handoff-status-pulse 1.8s ease-out infinite; }
+            @media (prefers-reduced-motion: reduce) { .handoff-status-pulse { animation: none; } }
+            [data-motion="reduce"] .handoff-status-pulse { animation: none; }
+            ${tabGroupCss()}
+          `}</style>
           <div style="padding:10px 12px 4px;display:flex;justify-content:space-between;align-items:center;gap:8px">
             <div style="display:flex;align-items:baseline;gap:8px;min-width:0">
               <strong style="font-size:13px;font-weight:600">{ctx.t("panel.title")}</strong>
@@ -970,11 +1226,17 @@ export default Plugin.define({
               <For each={STATUSES}>
                 {(status) => (
                   <span title={statusHint(status)} style="display:inline-flex;align-items:center;gap:4px">
-                    <span style={`width:6px;height:6px;border-radius:50%;background:${COLORS[status]}`} />
+                    <span
+                      class={status === "running" ? "handoff-status-pulse" : undefined}
+                      style={`width:6px;height:6px;border-radius:50%;background:${COLORS[status]}`}
+                    />
                     {statusLabel(status)}
                   </span>
                 )}
               </For>
+            </div>
+            <div style="padding:0 12px 6px;font-size:10px;opacity:.4">
+              {`${ctx.t("drag.hint")} · ${ctx.t("menu.hint")}`}
             </div>
           </Show>
 
@@ -1020,6 +1282,90 @@ export default Plugin.define({
       )
     }
 
+    const linkSession = async (session: MountedSession) => {
+      try {
+        const result = (await session.server.client
+          .rpc(Handoff)
+          .candidates({ sessionID: session.id })) as CandidatesResult
+        const options = [
+          ...(result.parent
+            ? [{ title: ctx.t("link.clear"), value: "", description: ctx.t("link.clear") }]
+            : []),
+          ...result.rows.map((row) => ({
+            title: row.title,
+            value: row.id,
+            description: [tail(row.directory), row.agent].filter(Boolean).join(" · "),
+          })),
+        ]
+        if (options.length === 0) {
+          ctx.toast.show({ title: ctx.t("link.empty") })
+          return
+        }
+
+        const choice = await ctx.dialogs.select<string>({
+          title: ctx.t("link.title"),
+          placeholder: ctx.t("link.search"),
+          options,
+        })
+        if (choice === undefined) return
+
+        if (choice === "") {
+          const response = (await session.server.client
+            .rpc(Handoff)
+            .unlink({ sessionID: session.id })) as UnlinkResult
+          if (!response.ok) {
+            ctx.toast.show({ title: response.error ?? ctx.t("link.failed"), variant: "error" })
+            return
+          }
+          setHandoffRevision((value) => value + 1)
+          ctx.toast.show({ title: ctx.t("link.unlinked"), variant: "success" })
+          return
+        }
+
+        const response = (await session.server.client
+          .rpc(Handoff)
+          .link({ sessionID: session.id, parentID: choice })) as LinkResult
+        if (!response.ok) {
+          ctx.toast.show({ title: response.error ?? ctx.t("link.failed"), variant: "error" })
+          return
+        }
+        const parentTitle = result.rows.find((row) => row.id === choice)?.title ?? choice
+        setHandoffRevision((value) => value + 1)
+        ctx.toast.show({ title: ctx.t("link.linked", { title: parentTitle }), variant: "success" })
+      } catch (cause) {
+        ctx.toast.show({
+          title: ctx.t("link.failed"),
+          description: cause instanceof Error ? cause.message : String(cause),
+          variant: "error",
+        })
+      }
+    }
+
+    const LinkButton = (props: { session: MountedSession }) => {
+      const [busy, setBusy] = createSignal(false)
+      const run = async () => {
+        if (busy()) return
+        setBusy(true)
+        try {
+          await linkSession(props.session)
+        } finally {
+          setBusy(false)
+        }
+      }
+      return (
+        <ctx.ui.Tooltip value={ctx.t("link.hint")} placement="bottom">
+          <ctx.ui.IconButton
+            icon="link"
+            label={ctx.t("link")}
+            size="small"
+            variant="ghost"
+            busy={busy()}
+            onClick={() => void run()}
+          />
+        </ctx.ui.Tooltip>
+      )
+    }
+
     ctx.add(Panel, {
       id: PANEL,
       region: "side",
@@ -1034,7 +1380,27 @@ export default Plugin.define({
       },
       list: (input) => (input.open.includes(PANEL) ? [tab] : []),
       closed: () => ({ title: ctx.t("panel.title"), icon: "status" as const }),
-      render: (props) => <TreeBody session={props.session} />,
+      render: (props) => <TreeBody session={props.session} screen={props.screen} />,
+    })
+
+    ctx.add(Slot, {
+      at: "session.header",
+      order: 10,
+      render: (input) => <LinkButton session={input.session} />,
+    })
+
+    ctx.add(LinkHandler, {
+      priority: 10,
+      match: (link) => link.origin === ctx.id && link.href.startsWith(LINK_PREFIX),
+      open: (link) => {
+        const rest = link.href.slice(LINK_PREFIX.length)
+        const slash = rest.indexOf("/")
+        if (slash <= 0) return
+        const server = decodeURIComponent(rest.slice(0, slash))
+        const id = decodeURIComponent(rest.slice(slash + 1))
+        if (!server || !id) return
+        ctx.tabs.open({ server, id }, { focus: true })
+      },
     })
 
     ctx.add(
@@ -1047,6 +1413,22 @@ export default Plugin.define({
         section: "session",
         slash: { name: "handoff-graph" },
         run: open,
+      }),
+    )
+
+    ctx.add(
+      Command,
+      (): Command => ({
+        id: "link",
+        title: ctx.t("link"),
+        description: ctx.t("link.hint"),
+        group: ctx.t("group"),
+        section: "session",
+        slash: { name: "handoff-link" },
+        run: () => {
+          const session = ctx.sessions.current()
+          if (session) void linkSession(session)
+        },
       }),
     )
 

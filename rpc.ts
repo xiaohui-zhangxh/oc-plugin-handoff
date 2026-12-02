@@ -11,6 +11,7 @@ export type HandoffNode = {
   directory?: string
   created: number
   updated?: number
+  idle?: number
   status: HandoffStatus
   subagentCount: number
   missing?: boolean
@@ -40,6 +41,7 @@ export type SubagentRow = {
   title: string
   agent?: string
   status: "idle" | "running" | "failed"
+  created: number
   updated?: number
 }
 
@@ -83,6 +85,29 @@ export type WindowGroup = {
   focus?: string
 }
 
+export type Candidate = {
+  id: string
+  title: string
+  agent?: string
+  directory?: string
+  updated?: number
+}
+
+export type CandidatesResult = {
+  rows: Candidate[]
+  parent?: string
+}
+
+export type LinkResult = {
+  ok: boolean
+  error?: string
+}
+
+export type UnlinkResult = {
+  ok: boolean
+  error?: string
+}
+
 const optionalString = { type: "string" } as const
 
 const node = {
@@ -95,6 +120,7 @@ const node = {
     directory: optionalString,
     created: { type: "number" },
     updated: { type: "number" },
+    idle: { type: "number" },
     status: { type: "string", enum: ["idle", "running", "failed", "deleted"] },
     subagentCount: { type: "number" },
     missing: { type: "boolean" },
@@ -122,9 +148,10 @@ const row = {
     title: { type: "string" },
     agent: optionalString,
     status: { type: "string", enum: ["idle", "running", "failed"] },
+    created: { type: "number" },
     updated: { type: "number" },
   },
-  required: ["id", "title", "status"],
+  required: ["id", "title", "status", "created"],
   additionalProperties: false,
 } as const
 
@@ -231,6 +258,78 @@ export const Handoff = Rpc.define({
           focus: { type: "string" },
         },
         required: ["sessions"],
+        additionalProperties: false,
+      },
+    },
+    candidates: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+        },
+        required: ["sessionID"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          rows: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                id: { type: "string" },
+                title: { type: "string" },
+                agent: { type: "string" },
+                directory: { type: "string" },
+                updated: { type: "number" },
+              },
+              required: ["id", "title"],
+              additionalProperties: false,
+            },
+          },
+          parent: { type: "string" },
+        },
+        required: ["rows"],
+        additionalProperties: false,
+      },
+    },
+    link: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          parentID: { type: "string" },
+        },
+        required: ["sessionID", "parentID"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          error: { type: "string" },
+        },
+        required: ["ok"],
+        additionalProperties: false,
+      },
+    },
+    unlink: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+        },
+        required: ["sessionID"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          error: { type: "string" },
+        },
+        required: ["ok"],
         additionalProperties: false,
       },
     },
