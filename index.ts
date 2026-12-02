@@ -1,0 +1,595 @@
+import { Plugin } from "@opencode/plugin"
+import { createHash } from "node:crypto"
+import { access, readFile } from "node:fs/promises"
+import { basename, resolve } from "node:path"
+import { Handoff, type ForkResult, type HandoffGraph, type HandoffKind, type HandoffNode, type HandoffStatus, type StageWindowInput, type StageWindowResult, type SubagentList, type WindowGroup } from "./rpc"
+
+const KEYS = ["goal", "state", "done", "todo", "branch", "worktree", "acceptance", "forbidden", "next"] as const
+
+type GenericHandoff = Record<(typeof KEYS)[number], string>
+
+type HandoffState = {
+  sessionID: string
+  prompted: boolean
+  contentHash: string
+  title?: string
+}
+
+type HandoffMeta = {
+  parent?: string
+  kind?: HandoffKind
+  at?: number
+}
+
+type SessionInfo = {
+  id: string
+  parentID?: string
+  agent?: string
+  title?: string
+  location?: { directory?: string }
+  metadata?: Record<string, unknown>
+  outcome?: "succeeded" | "failed" | "interrupted"
+  time?: { created?: unknown; updated?: unknown; busy?: unknown; idle?: unknown }
+}
+
+const PAGE = 200
+const MAX_PAGES = 10
+const MAX_NODES = 500
+const MAX_SUBAGENTS = 500
+const WINDOW_KEY = "window-group"
+const WINDOW_TTL = 5 * 60_000
+
+function parseGenericHandoff(md: string): GenericHandoff | null {
+  const out: Record<string, string> = {}
+  for (const key of KEYS) {
+    const match = md.match(new RegExp("^\\| `" + key + "` \\| (.*) \\|$", "m"))
+    if (!match) return null
+    out[key] = match[1].trim()
+  }
+  return out as GenericHandoff
+}
+
+function strip(value: string): string {
+  return value.replaceAll("`", "").trim()
+}
+
+function firstCode(value: string): string {
+  const match = value.match(/`([^`]+)`/)
+  return (match ? match[1] : strip(value)).trim()
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function contentHash(path: string, md: string): string {
+  return createHash("sha256").update(resolve(path)).update("\0").update(md).digest("hex")
+}
+
+function readState(value: unknown): HandoffState | null {
+  if (typeof value !== "string") return null
+  try {
+    const parsed = JSON.parse(value) as Partial<HandoffState>
+    if (typeof parsed.sessionID !== "string" || typeof parsed.prompted !== "boolean") return null
+    return parsed as HandoffState
+  } catch {
+    return null
+  }
+}
+
+async function validateGeneric(handoffPath: string, nextOverride?: string) {
+  let md: string
+  try {
+    md = await readFile(handoffPath, "utf8")
+  } catch {
+    return { ok: false, errors: [`handoff not found: ${handoffPath}`], handoff: null, hash: "" }
+  }
+
+  const handoff = parseGenericHandoff(md)
+  if (!handoff) {
+    return { ok: false, errors: ["handoff 缺少 9 个字段之一"], handoff: null, hash: "" }
+  }
+
+  const errors: string[] = []
+  for (const key of KEYS) {
+    if (key === "next" && nextOverride?.trim()) continue
+    if (!strip(handoff[key])) errors.push(`empty field: ${key}`)
+  }
+
+  const branch = firstCode(handoff.branch)
+  const worktree = firstCode(handoff.worktree)
+  if ((branch.includes("N/A") || worktree.includes("N/A")) && !md.includes("不是 git 仓库")) {
+    errors.push("branch/worktree N/A without reason")
+  }
+  if (worktree.startsWith("/")) {
+    try {
+      await access(worktree)
+    } catch {
+      errors.push(`worktree not found: ${worktree}`)
+    }
+  }
+
+  return { ok: errors.length === 0, errors, handoff, hash: contentHash(handoffPath, md) }
+}
+
+function firstHeading(md: string): string | null {
+  const match = md.match(/^#\s+(.+)$/m)
+  return match ? match[1].trim() : null
+}
+
+function handoffText(handoff: string, next: string): string {
+  return [
+    `读取 handoff：${handoff}`,
+    `先复述 goal / state / todo，再继续：${next}`,
+    `不要重复已完成；遇到边界停下并说明；用中文汇报进度和结论；代码、命令、路径、标识符保留原文。`,
+  ].join("\n")
+}
+
+function millis(value: unknown): number {
+  if (typeof value === "number") return value
+  if (value instanceof Date) return value.getTime()
+  if (value && typeof value === "object") {
+    const time = value as { epochMillis?: unknown; epochMilliseconds?: unknown }
+    if (typeof time.epochMillis === "number") return time.epochMillis
+    if (typeof time.epochMilliseconds === "number") return time.epochMilliseconds
+  }
+  return 0
+}
+
+function metaOf(info: SessionInfo): HandoffMeta {
+  const value = info.metadata?.handoff
+  if (!value || typeof value !== "object") return {}
+  const record = value as Record<string, unknown>
+  return {
+    parent: typeof record.parent === "string" ? record.parent : undefined,
+    kind: record.kind === "pipeline" ? "pipeline" : record.kind === "handoff" ? "handoff" : undefined,
+    at: typeof record.at === "number" ? record.at : undefined,
+  }
+}
+
+function statusOf(info: SessionInfo): HandoffStatus {
+  const busy = millis(info.time?.busy)
+  const idle = millis(info.time?.idle)
+  if (busy > 0 && busy > idle) return "running"
+  if (info.outcome === "failed") return "failed"
+  return "idle"
+}
+
+function titleOf(info: SessionInfo): string {
+  return info.title?.trim() || info.agent || info.id
+}
+
+function created(info: SessionInfo): number {
+  return millis(info.time?.created)
+}
+
+function updated(info: SessionInfo): number {
+  return millis(info.time?.updated)
+}
+
+type ListInput = {
+  limit?: number
+  order?: "asc" | "desc"
+  parentID?: string
+  directory?: string
+  cursor?: string
+}
+
+async function listSessions(ctx: Plugin.Context, input: ListInput) {
+  const response = await ctx.session.list(input as never)
+  return {
+    data: (response?.data ?? []) as unknown as SessionInfo[],
+    next: response?.cursor?.next as string | undefined,
+  }
+}
+
+async function collectSessions(ctx: Plugin.Context, directory?: string) {
+  const map = new Map<string, SessionInfo>()
+  let cursor: string | undefined
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const response = await listSessions(ctx, {
+      limit: PAGE,
+      order: "desc",
+      ...(directory ? { directory } : {}),
+      ...(cursor ? { cursor } : {}),
+    })
+    for (const info of response.data) map.set(info.id, info)
+    cursor = response.next
+    if (!cursor) break
+  }
+  return map
+}
+
+// The session list can be scoped to a directory, so a parent that is not listed may still exist.
+// Fetch it instead of drawing a ghost node; only a failed get means the session is gone.
+async function ensureSession(ctx: Plugin.Context, map: Map<string, SessionInfo>, sessionID: string) {
+  const existing = map.get(sessionID)
+  if (existing) return existing
+  try {
+    const info = (await ctx.session.get({ sessionID })) as unknown as SessionInfo
+    map.set(info.id, info)
+    return info
+  } catch {
+    return undefined
+  }
+}
+
+async function buildGraph(ctx: Plugin.Context, sessionID: string): Promise<HandoffGraph> {
+  const current = (await ctx.session.get({ sessionID }).catch(() => undefined)) as SessionInfo | undefined
+  if (!current) throw new Error(`找不到会话 ${sessionID}`)
+
+  let truncated = false
+  let map: Map<string, SessionInfo>
+  try {
+    map = await collectSessions(ctx)
+  } catch {
+    map = new Map()
+  }
+  map.set(current.id, current)
+
+  // A server that scopes list() by directory can still answer for the current session's directory.
+  if (map.size <= 1 && current.location?.directory) {
+    try {
+      const local = await collectSessions(ctx, current.location.directory)
+      for (const [id, info] of local) if (!map.has(id)) map.set(id, info)
+    } catch {}
+  }
+
+  // Walk up the handoff chain. The last reachable node is the root; a missing parent becomes a ghost root
+  // so the edge is kept and the panel can show a grey placeholder instead of detaching the subtree.
+  let rootID = current.id
+  let cursorInfo: SessionInfo = current
+  const chain = new Set([current.id])
+  for (let depth = 0; depth < MAX_NODES; depth++) {
+    // A subagent belongs to its parent's timeline, not the handoff chain. Stop there instead of
+    // following the metadata it inherited, which points at its parent's handoff source.
+    const parentID = cursorInfo.parentID ? undefined : metaOf(cursorInfo).parent
+    if (!parentID) {
+      rootID = cursorInfo.id
+      break
+    }
+    if (chain.has(parentID)) {
+      rootID = cursorInfo.id
+      break
+    }
+    const parent = await ensureSession(ctx, map, parentID)
+    if (!parent) {
+      rootID = parentID
+      break
+    }
+    chain.add(parentID)
+    cursorInfo = parent
+    rootID = parent.id
+  }
+
+  const children = new Map<string, SessionInfo[]>()
+  const subagentCounts = new Map<string, number>()
+  for (const info of map.values()) {
+    // Sessions with parentID are subagents; they inherit metadata from their parent, so they must never
+    // be treated as handoff children or they would appear in the tree as if a handoff created them.
+    if (info.parentID) {
+      subagentCounts.set(info.parentID, (subagentCounts.get(info.parentID) ?? 0) + 1)
+      continue
+    }
+    const parentID = metaOf(info).parent
+    if (!parentID) continue
+    const siblings = children.get(parentID)
+    if (siblings) siblings.push(info)
+    else children.set(parentID, [info])
+  }
+  for (const siblings of children.values()) {
+    siblings.sort((left, right) => created(left) - created(right) || left.id.localeCompare(right.id))
+  }
+
+  const nodes: HandoffNode[] = []
+  const edges: HandoffGraph["edges"] = []
+  const visited = new Set<string>()
+  const queue: string[] = [rootID]
+
+  while (queue.length > 0) {
+    const id = queue.shift() as string
+    if (visited.has(id)) continue
+    visited.add(id)
+    if (nodes.length >= MAX_NODES) {
+      truncated = true
+      break
+    }
+
+    const info = map.get(id)
+    const meta = info ? metaOf(info) : {}
+    nodes.push({
+      id,
+      ...(meta.parent ? { parentID: meta.parent } : {}),
+      title: info ? titleOf(info) : "会话已删除",
+      ...(info?.agent ? { agent: info.agent } : {}),
+      ...(info?.location?.directory ? { directory: info.location.directory } : {}),
+      created: info ? created(info) : 0,
+      ...(info ? { updated: updated(info) } : {}),
+      status: info ? statusOf(info) : "deleted",
+      subagentCount: subagentCounts.get(id) ?? 0,
+      ...(info ? {} : { missing: true }),
+      ...(meta.kind ? { kind: meta.kind } : {}),
+    })
+
+    for (const child of children.get(id) ?? []) {
+      if (visited.has(child.id)) continue
+      const childMeta = metaOf(child)
+      edges.push({ from: id, to: child.id, at: childMeta.at ?? created(child) })
+      queue.push(child.id)
+    }
+  }
+
+  const present = new Set(nodes.map((node) => node.id))
+  return {
+    rootID,
+    currentID: current.id,
+    nodes,
+    edges: edges.filter((edge) => present.has(edge.from) && present.has(edge.to)),
+    ...(truncated ? { truncated: true } : {}),
+  }
+}
+
+function titleFromPrompt(prompt: string): string {
+  const line = prompt.split("\n").map((value) => value.trim()).find(Boolean) ?? ""
+  const title = line.replace(/^#+\s*/, "").trim() || "交棒会话"
+  return title.length > 60 ? `${title.slice(0, 60)}…` : title
+}
+
+// A fork from the tree takes only the next prompt. The new session gets the same directory and a
+// metadata.handoff link, but no parentID, so it stays a top-level session in its own tab.
+async function buildFork(ctx: Plugin.Context, sessionID: string, prompt: string): Promise<ForkResult> {
+  const parent = (await ctx.session.get({ sessionID }).catch(() => undefined)) as SessionInfo | undefined
+  if (!parent) return { ok: false, error: `找不到会话 ${sessionID}` }
+
+  const text = prompt.trim()
+  if (!text) return { ok: false, error: "提示词为空" }
+
+  const title = titleFromPrompt(text)
+  const createInput: {
+    title: string
+    agent: string
+    location?: { directory: string }
+    metadata: { handoff: { parent: string; kind: HandoffKind; at: number } }
+  } = {
+    title,
+    agent: "build",
+    metadata: { handoff: { parent: sessionID, kind: "handoff", at: Date.now() } },
+  }
+  if (parent.location?.directory) createInput.location = { directory: parent.location.directory }
+
+  let created: { id: string }
+  try {
+    created = await ctx.session.create(createInput)
+  } catch (error) {
+    return { ok: false, error: `创建 session 失败: ${errorText(error)}` }
+  }
+
+  let error: string | undefined
+  try {
+    await ctx.session.prompt({
+      sessionID: created.id,
+      text: `${text}\n\n发起交棒的 session：${sessionID}`,
+    })
+  } catch (cause) {
+    error = errorText(cause)
+    console.error("[handoff] fork prompt failed", error)
+  }
+
+  return {
+    ok: true,
+    sessionID: created.id,
+    title,
+    prompted: error === undefined,
+    ...(error ? { error } : {}),
+  }
+}
+
+type StoredWindowGroup = {
+  server: string
+  sessions: string[]
+  focus?: string
+  at: number
+}
+
+async function stageWindowGroup(ctx: Plugin.Context, input: StageWindowInput): Promise<StageWindowResult> {
+  const sessions = [...new Set(input.sessions.filter((id) => typeof id === "string" && id.length > 0))].slice(0, 200)
+  if (sessions.length === 0) return { ok: false, error: "没有可打开的会话" }
+
+  const group: StoredWindowGroup = {
+    server: input.server,
+    sessions,
+    ...(input.focus && sessions.includes(input.focus) ? { focus: input.focus } : {}),
+    at: Date.now(),
+  }
+  await ctx.storage.set(WINDOW_KEY, JSON.stringify(group))
+  return { ok: true }
+}
+
+// The new window's plugin instance claims this once. The stage is kept for a short time so a window
+// the user opens by hand (Cmd+Shift+N) can still pick it up, and a stale stage cannot surprise them later.
+async function claimWindowGroup(ctx: Plugin.Context): Promise<WindowGroup> {
+  const raw = await ctx.storage.get(WINDOW_KEY)
+  if (typeof raw !== "string" || !raw) return { sessions: [] }
+  await ctx.storage.set(WINDOW_KEY, "")
+
+  let parsed: StoredWindowGroup
+  try {
+    parsed = JSON.parse(raw) as StoredWindowGroup
+  } catch {
+    return { sessions: [] }
+  }
+  if (typeof parsed.server !== "string" || !Array.isArray(parsed.sessions) || typeof parsed.at !== "number") {
+    return { sessions: [] }
+  }
+  if (Date.now() - parsed.at > WINDOW_TTL) return { sessions: [] }
+
+  const sessions = parsed.sessions.filter((id): id is string => typeof id === "string" && id.length > 0).slice(0, 200)
+  const focus = typeof parsed.focus === "string" && sessions.includes(parsed.focus) ? parsed.focus : undefined
+  return {
+    server: parsed.server,
+    sessions,
+    ...(focus ? { focus } : {}),
+  }
+}
+
+async function buildSubagents(ctx: Plugin.Context, sessionID: string, limit: number): Promise<SubagentList> {  const map = new Map<string, SessionInfo>()
+  let cursor: string | undefined
+  for (let page = 0; page < MAX_PAGES && map.size < MAX_SUBAGENTS; page++) {
+    const response = await listSessions(ctx, {
+      parentID: sessionID,
+      order: "desc",
+      limit: PAGE,
+      ...(cursor ? { cursor } : {}),
+    })
+    for (const info of response.data) map.set(info.id, info)
+    cursor = response.next
+    if (!cursor) break
+  }
+
+  const sorted = [...map.values()].sort((left, right) => {
+    const rank = (info: SessionInfo) => (statusOf(info) === "running" ? 0 : 1)
+    return rank(left) - rank(right) || updated(right) - updated(left)
+  })
+
+  return {
+    rows: sorted.slice(0, limit).map((info) => {
+      const status = statusOf(info)
+      return {
+        id: info.id,
+        title: titleOf(info),
+        ...(info.agent ? { agent: info.agent } : {}),
+        status: status === "deleted" ? "idle" : status,
+        ...(updated(info) > 0 ? { updated: updated(info) } : {}),
+      }
+    }),
+    total: sorted.length,
+  }
+}
+
+export default Plugin.define({
+  id: "handoff",
+  async setup(ctx) {
+    await ctx.rpc.register(Handoff, {
+      graph: async (input) => {
+        const { sessionID } = input as { sessionID?: string }
+        if (!sessionID) throw new Error("缺少 sessionID")
+        return buildGraph(ctx, sessionID)
+      },
+      subagents: async (input) => {
+        const { sessionID, limit } = input as { sessionID?: string; limit?: number }
+        if (!sessionID) throw new Error("缺少 sessionID")
+        const size = Math.min(MAX_SUBAGENTS, Math.max(1, Math.round(limit ?? 50)))
+        return buildSubagents(ctx, sessionID, size)
+      },
+      fork: async (input) => {
+        const { sessionID, prompt } = input as { sessionID?: string; prompt?: string }
+        if (!sessionID) return { ok: false, error: "缺少 sessionID" }
+        if (typeof prompt !== "string" || !prompt.trim()) return { ok: false, error: "提示词为空" }
+        return buildFork(ctx, sessionID, prompt)
+      },
+      stageWindow: async (input) => {
+        const { server, sessions, focus } = input as { server?: string; sessions?: string[]; focus?: string }
+        if (!server) return { ok: false, error: "缺少 server" }
+        if (!Array.isArray(sessions)) return { ok: false, error: "缺少 sessions" }
+        return stageWindowGroup(ctx, { server, sessions, ...(focus ? { focus } : {}) })
+      },
+      claimWindow: async () => claimWindowGroup(ctx),
+    })
+
+    await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "session_handoff",
+        description:
+          "Hand off the current work to a new build session using a generic handoff file. Use for manual mid-task handoff; not for /pipeline Phase A->B.",
+        input: {
+          type: "object",
+          properties: {
+            handoff: { type: "string", description: "Absolute path to the generic handoff.md" },
+            next: { type: "string", description: "Optional override for the next step" },
+            title: { type: "string", description: "Optional new session title" },
+          },
+          required: ["handoff"],
+          additionalProperties: false,
+        },
+        execute: async (input, context) => {
+          const args = input as { handoff: string; next?: string; title?: string }
+          const result = await validateGeneric(args.handoff, args.next)
+          if (!result.ok || !result.handoff) {
+            throw new Error(`session_handoff: ${result.errors.join("; ")}`)
+          }
+
+          const next = (args.next?.trim() || strip(result.handoff.next)).trim()
+          if (!next) throw new Error("session_handoff: next 为空")
+
+          // The parent id belongs in the key: two sessions using the same handoff text and next step are
+          // two different handoffs and must not reuse each other's child session.
+          const key = `session-handoff:${context.sessionID}:${result.hash}:${next}`
+          const prior = readState(await ctx.storage.get(key))
+
+          const md = await readFile(args.handoff, "utf8")
+          const title = args.title?.trim() || firstHeading(md) || `handoff: ${basename(args.handoff, ".md")}`
+          const worktree = firstCode(result.handoff.worktree)
+
+          let sessionID = prior?.sessionID ?? ""
+          if (sessionID) {
+            try {
+              await ctx.session.get({ sessionID })
+            } catch {
+              sessionID = ""
+            }
+          }
+          if (prior?.prompted && sessionID) {
+            return { content: `Handoff already started: ${sessionID}` }
+          }
+
+          let created = false
+          if (!sessionID) {
+            const createInput: {
+              title: string
+              agent: string
+              location?: { directory: string }
+              metadata: { handoff: { parent: string; kind: HandoffKind; at: number } }
+            } = {
+              title,
+              agent: "build",
+              metadata: { handoff: { parent: context.sessionID, kind: "handoff", at: Date.now() } },
+            }
+            if (worktree.startsWith("/")) createInput.location = { directory: worktree }
+            try {
+              const session = await ctx.session.create(createInput)
+              sessionID = session.id
+              created = true
+            } catch (error) {
+              throw new Error(`session_handoff: 创建 session 失败: ${errorText(error)}`)
+            }
+          }
+
+          const state: HandoffState = {
+            sessionID,
+            prompted: false,
+            contentHash: result.hash,
+            title,
+          }
+          await ctx.storage.set(key, JSON.stringify(state))
+
+          try {
+            await ctx.session.prompt({
+              sessionID,
+              text: `${handoffText(args.handoff, next)}\n\n发起交棒的 session：${context.sessionID}`,
+            })
+          } catch (error) {
+            const message = errorText(error)
+            console.error("[handoff] session_handoff prompt failed", message)
+            return {
+              content: `Handoff session created: ${sessionID}; prompt failed: ${message}. Retry session_handoff with the same handoff to resend the prompt; do not create another session.`,
+            }
+          }
+
+          const done: HandoffState = { ...state, prompted: true }
+          await ctx.storage.set(key, JSON.stringify(done))
+          return { content: created ? `Handoff started: ${sessionID}` : `Handoff prompt resent: ${sessionID}` }
+        },
+      })
+    })
+  },
+})

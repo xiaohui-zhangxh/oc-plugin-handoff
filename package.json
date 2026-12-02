@@ -1,0 +1,20 @@
+{
+  "name": "oc-plugin-handoff",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OpenCode v2 plugin: manual session handoff and a handoff tree side panel",
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite build --watch",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.4.3",
+    "solid-js": "^1.9.0"
+  },
+  "devDependencies": {
+    "vite": "^7.0.0",
+    "vite-plugin-solid": "^2.11.0"
+  }
+}
