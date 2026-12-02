@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { Command, LinkHandler, MenuItem, Panel, Plugin, Slot, type MountedSession, type PanelTab, type SessionScreen } from "@opencode/plugin/gui"
-import { Handoff, type CandidatesResult, type ForkResult, type HandoffGraph, type HandoffNode, type HandoffStatus, type LinkResult, type StageWindowResult, type SubagentList, type SubagentRow, type UnlinkResult, type WindowGroup } from "../rpc"
+import { Handoff, type CandidatesResult, type ForkResult, type HandoffGraph, type HandoffNode, type HandoffStatus, type LinkResult, type StageWindowResult, type SubagentList, type SubagentRow, type TagResult, type UnlinkResult, type WindowGroup } from "../rpc"
 import { childrenOf, defaultExpanded, visibleRows, type TreeRow } from "./view"
 
 const PANEL = "tree"
@@ -52,6 +52,16 @@ function Chevron(props: { open: boolean }) {
         stroke-linecap="round"
         stroke-linejoin="round"
       />
+    </svg>
+  )
+}
+
+// A browser-window outline reads as "this session has a tab" without adding another text badge.
+function TabIcon() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+      <rect x="2" y="2.5" width="8" height="7" rx="1.2" stroke="currentColor" stroke-width="1.1" />
+      <path d="M2 4.6H10" stroke="currentColor" stroke-width="1.1" />
     </svg>
   )
 }
@@ -111,6 +121,14 @@ export default Plugin.define({
       "menu.reference": "Reference in prompt",
       "menu.referenced": "Session referenced",
       "menu.fork": "Start a child session",
+      "menu.markDone": "Mark as done",
+      "menu.unmarkDone": "Clear done mark",
+      "tag.done": "Done",
+      "tag.marked": "Marked as done",
+      "tag.cleared": "Done mark cleared",
+      "tag.failed": "Could not update the session tag",
+      "tab.openClose": "Open in a tab; click to close it",
+      "tab.close": "Close tab",
       "menu.copied": "Copied",
       "menu.copyFailed": "Could not copy",
       "menu.referenceFailed": "Could not reference the session",
@@ -187,6 +205,14 @@ export default Plugin.define({
       "menu.reference": "引用到输入框",
       "menu.referenced": "已引用会话",
       "menu.fork": "新建子会话",
+      "menu.markDone": "标记完成",
+      "menu.unmarkDone": "取消完成标记",
+      "tag.done": "完成",
+      "tag.marked": "已标记完成",
+      "tag.cleared": "已取消完成标记",
+      "tag.failed": "更新标签失败",
+      "tab.openClose": "已在标签页打开，点击关闭",
+      "tab.close": "关闭标签页",
       "menu.copied": "已复制",
       "menu.copyFailed": "复制失败",
       "menu.referenceFailed": "引用会话失败",
@@ -350,6 +376,18 @@ export default Plugin.define({
       const children = createMemo(() => {
         const graph = view()
         return graph ? childrenOf(graph) : new Map<string, HandoffNode[]>()
+      })
+
+      // ctx.tabs.list() is reactive, so opening or closing a tab updates the cards without polling.
+      // Only this window's tabs count; a session open in another window is not in this strip.
+      // Values are the tab keys, so the indicator can close the tab it points at.
+      const openTabs = createMemo(() => {
+        const tabs = new Map<string, string>()
+        const serverID = props.session.server.id
+        for (const tab of ctx.tabs.list()) {
+          if (tab.session && tab.session.server.id === serverID) tabs.set(tab.session.id, tab.key)
+        }
+        return tabs
       })
 
       const rows = createMemo(() => {
@@ -559,6 +597,7 @@ export default Plugin.define({
                 : [
                     { title: ctx.t("menu.reference"), value: "reference" },
                     { title: ctx.t("menu.fork"), value: "fork", description: ctx.t("fork.hint") },
+                    { title: node.tag ? ctx.t("menu.unmarkDone") : ctx.t("menu.markDone"), value: "tag" },
                   ]),
             ],
           })
@@ -566,6 +605,25 @@ export default Plugin.define({
           else if (choice === "copy-id") await copyNode(node.id)
           else if (choice === "reference") referenceNode(node)
           else if (choice === "fork") openFork(node)
+          else if (choice === "tag") {
+            const tag = node.tag ? "" : "done"
+            const result = (await props.session.server.client
+              .rpc(Handoff)
+              .tag({ sessionID: node.id, tag })) as TagResult
+            if (!result.ok) {
+              ctx.toast.show({
+                title: ctx.t("tag.failed"),
+                description: result.error,
+                variant: "error",
+              })
+              return
+            }
+            setHandoffRevision((value) => value + 1)
+            ctx.toast.show({
+              title: tag ? ctx.t("tag.marked") : ctx.t("tag.cleared"),
+              variant: "success",
+            })
+          }
         } catch (cause) {
           ctx.toast.show({
             title: ctx.t("menu.failed"),
@@ -1004,6 +1062,13 @@ export default Plugin.define({
         const isExpanded = () => expanded().has(node.id)
         const isCurrent = () => node.id === view()?.currentID
         const isMissing = () => node.missing === true
+        const open = () => openTabs().has(node.id) && !isCurrent() && !isMissing()
+        const closeTab = (event: MouseEvent) => {
+          event.preventDefault()
+          event.stopPropagation()
+          const key = openTabs().get(node.id)
+          if (key) ctx.tabs.close(key)
+        }
         const status = () => liveStatus(node)
         const directory = () => tail(node.directory)
         const foreign = () => Boolean(node.directory && currentDirectory() && node.directory !== currentDirectory())
@@ -1114,6 +1179,29 @@ export default Plugin.define({
                     {ctx.t("current")}
                   </span>
                 </Show>
+                <Show when={node.tag}>
+                  <span
+                    title={node.tag === "done" ? ctx.t("tag.done") : node.tag}
+                    style="flex:0 0 auto;padding:0 4px;border-radius:3px;font-size:9px;line-height:14px;background:rgba(34,197,94,.16);color:#22c55e;border:1px solid rgba(34,197,94,.35)"
+                  >
+                    {node.tag === "done" ? ctx.t("tag.done") : node.tag}
+                  </span>
+                </Show>
+                <Show when={open()}>
+                  <span style="margin-left:auto;flex:0 0 auto;display:inline-flex;align-items:center;padding-top:2px">
+                    <ctx.ui.Tooltip value={ctx.t("tab.openClose")} placement="bottom">
+                      <button
+                        type="button"
+                        class="handoff-tab-close"
+                        aria-label={ctx.t("tab.close")}
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onClick={closeTab}
+                      >
+                        <TabIcon />
+                      </button>
+                    </ctx.ui.Tooltip>
+                  </span>
+                </Show>
               </div>
 
               <Show when={hasMeta()}>
@@ -1183,6 +1271,12 @@ export default Plugin.define({
             .handoff-status-pulse { animation: handoff-status-pulse 1.8s ease-out infinite; }
             @media (prefers-reduced-motion: reduce) { .handoff-status-pulse { animation: none; } }
             [data-motion="reduce"] .handoff-status-pulse { animation: none; }
+            .handoff-tab-close {
+              display: inline-flex; align-items: center; justify-content: center;
+              width: 14px; height: 14px; padding: 0; border: 0; border-radius: 3px;
+              background: transparent; color: inherit; opacity: .45; cursor: pointer;
+            }
+            .handoff-tab-close:hover, .handoff-tab-close:focus-visible { opacity: .9; }
             ${tabGroupCss()}
           `}</style>
           <div style="padding:10px 12px 4px;display:flex;justify-content:space-between;align-items:center;gap:8px">

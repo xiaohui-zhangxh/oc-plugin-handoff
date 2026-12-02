@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { createHash } from "node:crypto"
 import { access, readFile } from "node:fs/promises"
 import { basename, resolve } from "node:path"
-import { Handoff, type CandidatesResult, type ForkResult, type HandoffGraph, type HandoffKind, type HandoffNode, type HandoffStatus, type LinkResult, type StageWindowInput, type StageWindowResult, type SubagentList, type UnlinkResult, type WindowGroup } from "./rpc"
+import { Handoff, type CandidatesResult, type ForkResult, type HandoffGraph, type HandoffKind, type HandoffNode, type HandoffStatus, type LinkResult, type StageWindowInput, type StageWindowResult, type SubagentList, type TagResult, type UnlinkResult, type WindowGroup } from "./rpc"
 
 const KEYS = ["goal", "state", "done", "todo", "branch", "worktree", "acceptance", "forbidden", "next"] as const
 
@@ -19,6 +19,7 @@ type HandoffMeta = {
   parent?: string
   kind?: HandoffKind
   at?: number
+  tag?: string
 }
 
 type SessionInfo = {
@@ -26,6 +27,7 @@ type SessionInfo = {
   parentID?: string
   agent?: string
   title?: string
+  model?: { id?: string; providerID?: string; variant?: string }
   location?: { directory?: string }
   metadata?: Record<string, unknown>
   outcome?: "succeeded" | "failed" | "interrupted"
@@ -144,6 +146,7 @@ function metaOf(info: SessionInfo): HandoffMeta {
     parent: typeof record.parent === "string" ? record.parent : undefined,
     kind: record.kind === "pipeline" ? "pipeline" : record.kind === "handoff" ? "handoff" : undefined,
     at: typeof record.at === "number" ? record.at : undefined,
+    tag: typeof record.tag === "string" && record.tag ? record.tag : undefined,
   }
 }
 
@@ -330,6 +333,7 @@ async function buildGraph(ctx: Plugin.Context, sessionID: string): Promise<Hando
       subagentCount: subagentCounts.get(id) ?? 0,
       ...(info ? {} : { missing: true }),
       ...(meta.kind ? { kind: meta.kind } : {}),
+      ...(meta.tag ? { tag: meta.tag } : {}),
     })
 
     for (const child of children.get(id) ?? []) {
@@ -352,8 +356,53 @@ async function buildGraph(ctx: Plugin.Context, sessionID: string): Promise<Hando
 
 function titleFromPrompt(prompt: string): string {
   const line = prompt.split("\n").map((value) => value.trim()).find(Boolean) ?? ""
-  const title = line.replace(/^#+\s*/, "").trim() || "交棒会话"
+  const title = line.replace(/^#{1,6}\s+/, "").trim() || "交棒会话"
   return title.length > 60 ? `${title.slice(0, 60)}…` : title
+}
+
+// The model writes the child title with the parent as context. A programmatic prefix would grow
+// with every handoff level, so the title stays one concise line instead of a composed path.
+function cleanGeneratedTitle(text: string): string {
+  const line = text.split("\n").map((value) => value.trim()).find(Boolean) ?? ""
+  return line
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^(title|标题)\s*[:：]\s*/i, "")
+    .replace(/^["'“”‘’]+|["'“”‘’]+$/g, "")
+    .replace(/[。.!！?？；;:,，]+$/, "")
+    .slice(0, 48)
+    .trim()
+}
+
+async function generatedTitle(ctx: Plugin.Context, parent: SessionInfo, prompt: string): Promise<string> {
+  const parentTitle = parent.title?.trim() ?? ""
+  const model =
+    parent.model?.id && parent.model?.providerID
+      ? {
+          id: parent.model.id,
+          providerID: parent.model.providerID,
+          ...(parent.model.variant ? { variant: parent.model.variant } : {}),
+        }
+      : undefined
+  try {
+    const result = await ctx.experimental.generate.text({
+      prompt: [
+        "Write a title for a child session in a handoff tree.",
+        `Parent session title: ${parentTitle || "(untitled)"}`,
+        "Child task:",
+        prompt.slice(0, 2000),
+        "Rules:",
+        "- Return only one title line. No explanation, quotes, or trailing punctuation.",
+        "- Keep it short: at most 24 Chinese characters or 40 Latin characters.",
+        "- You may keep the parent's issue tag such as #1813 for grouping.",
+        "- Do not repeat the full parent title or stack titles from earlier levels.",
+      ].join("\n"),
+      ...(model ? { model } : {}),
+    })
+    return cleanGeneratedTitle(result.text)
+  } catch (error) {
+    console.error("[handoff] title generation failed", errorText(error))
+    return ""
+  }
 }
 
 // A fork from the tree takes only the next prompt. The new session gets the same directory and a
@@ -365,7 +414,7 @@ async function buildFork(ctx: Plugin.Context, sessionID: string, prompt: string)
   const text = prompt.trim()
   if (!text) return { ok: false, error: "提示词为空" }
 
-  const title = titleFromPrompt(text)
+  const title = (await generatedTitle(ctx, parent, text)) || titleFromPrompt(text)
   const createInput: {
     title: string
     agent: string
@@ -502,9 +551,11 @@ async function buildLink(ctx: Plugin.Context, sessionID: string, parentID: strin
     cursor = (await ctx.session.get({ sessionID: next }).catch(() => undefined)) as SessionInfo | undefined
   }
 
+  const prior = child.metadata?.handoff
+  const base = prior && typeof prior === "object" ? (prior as Record<string, unknown>) : {}
   const metadata = {
     ...(child.metadata ?? {}),
-    handoff: { parent: parentID, kind: "handoff" as HandoffKind, at: Date.now() },
+    handoff: { ...base, parent: parentID, kind: "handoff" as HandoffKind, at: Date.now() },
   }
   try {
     await ctx.session.update({ sessionID: child.id, metadata })
@@ -517,10 +568,42 @@ async function buildLink(ctx: Plugin.Context, sessionID: string, parentID: strin
 async function buildUnlink(ctx: Plugin.Context, sessionID: string): Promise<UnlinkResult> {
   const info = (await ctx.session.get({ sessionID }).catch(() => undefined)) as SessionInfo | undefined
   if (!info) return { ok: false, error: `找不到会话 ${sessionID}` }
-  if (!info.metadata?.handoff) return { ok: true }
+  const current = info.metadata?.handoff
+  if (!current || typeof current !== "object") return { ok: true }
 
+  // Unlinking removes the tree relation but keeps a user tag, so marking a session done is not lost
+  // when its parent edge is later replaced.
+  const rest = { ...(current as Record<string, unknown>) }
+  delete rest.parent
+  delete rest.kind
+  delete rest.at
   const metadata = { ...info.metadata }
-  delete metadata.handoff
+  if (Object.keys(rest).length > 0) metadata.handoff = rest
+  else delete metadata.handoff
+  try {
+    await ctx.session.update({ sessionID: info.id, metadata })
+  } catch (error) {
+    return { ok: false, error: errorText(error) }
+  }
+  return { ok: true }
+}
+
+const TAG_MAX = 24
+
+async function buildTag(ctx: Plugin.Context, sessionID: string, tag: string): Promise<TagResult> {
+  const info = (await ctx.session.get({ sessionID }).catch(() => undefined)) as SessionInfo | undefined
+  if (!info) return { ok: false, error: `找不到会话 ${sessionID}` }
+  if (info.parentID) return { ok: false, error: "子代理会话不能设置标签" }
+
+  const value = tag.trim().slice(0, TAG_MAX)
+  const current = info.metadata?.handoff
+  const handoff = current && typeof current === "object" ? { ...(current as Record<string, unknown>) } : {}
+  if (value) handoff.tag = value
+  else delete handoff.tag
+
+  const metadata = { ...(info.metadata ?? {}) }
+  if (Object.keys(handoff).length > 0) metadata.handoff = handoff
+  else delete metadata.handoff
   try {
     await ctx.session.update({ sessionID: info.id, metadata })
   } catch (error) {
@@ -612,6 +695,11 @@ export default Plugin.define({
         if (!sessionID) return { ok: false, error: "缺少 sessionID" }
         return buildUnlink(ctx, sessionID)
       },
+      tag: async (input) => {
+        const { sessionID, tag } = input as { sessionID?: string; tag?: string }
+        if (!sessionID) return { ok: false, error: "缺少 sessionID" }
+        return buildTag(ctx, sessionID, tag ?? "")
+      },
     })
 
     await ctx.tool.transform((editor) => {
@@ -624,7 +712,7 @@ export default Plugin.define({
           properties: {
             handoff: { type: "string", description: "Absolute path to the generic handoff.md" },
             next: { type: "string", description: "Optional override for the next step" },
-            title: { type: "string", description: "Optional new session title" },
+            title: { type: "string", description: "Optional new session title; when omitted a short title is generated from the parent and handoff" },
           },
           required: ["handoff"],
           additionalProperties: false,
@@ -645,7 +733,7 @@ export default Plugin.define({
           const prior = readState(await ctx.storage.get(key))
 
           const md = await readFile(args.handoff, "utf8")
-          const title = args.title?.trim() || firstHeading(md) || `handoff: ${basename(args.handoff, ".md")}`
+          const rawTitle = args.title?.trim() || firstHeading(md) || `handoff: ${basename(args.handoff, ".md")}`
           const worktree = firstCode(result.handoff.worktree)
 
           let sessionID = prior?.sessionID ?? ""
@@ -660,8 +748,14 @@ export default Plugin.define({
             return { content: `Handoff already started: ${sessionID}` }
           }
 
+          let title = prior?.title?.trim() || rawTitle
           let created = false
           if (!sessionID) {
+            const parent = (await ctx.session.get({ sessionID: context.sessionID }).catch(() => undefined)) as
+              | SessionInfo
+              | undefined
+            const generated = args.title?.trim() || !parent ? "" : await generatedTitle(ctx, parent, `${rawTitle}\n\n${md}`)
+            title = generated || rawTitle
             const createInput: {
               title: string
               agent: string

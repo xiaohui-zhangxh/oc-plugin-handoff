@@ -16,6 +16,7 @@ export type HandoffNode = {
   subagentCount: number
   missing?: boolean
   kind?: HandoffKind
+  tag?: string
 }
 
 export type HandoffEdge = {
@@ -65,6 +66,16 @@ export type ForkResult = {
   sessionID?: string
   title?: string
   prompted?: boolean
+  error?: string
+}
+
+export type TagInput = {
+  sessionID: string
+  tag?: string
+}
+
+export type TagResult = {
+  ok: boolean
   error?: string
 }
 
@@ -125,6 +136,7 @@ const node = {
     subagentCount: { type: "number" },
     missing: { type: "boolean" },
     kind: { type: "string", enum: ["handoff", "pipeline"] },
+    tag: optionalString,
   },
   required: ["id", "title", "created", "status", "subagentCount"],
   additionalProperties: false,
@@ -319,6 +331,26 @@ export const Handoff = Rpc.define({
         type: "object",
         properties: {
           sessionID: { type: "string" },
+        },
+        required: ["sessionID"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          error: { type: "string" },
+        },
+        required: ["ok"],
+        additionalProperties: false,
+      },
+    },
+    tag: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          tag: { type: "string" },
         },
         required: ["sessionID"],
         additionalProperties: false,
