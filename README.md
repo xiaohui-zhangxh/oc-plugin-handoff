@@ -6,9 +6,10 @@ An OpenCode v2 plugin that moves manual session handoff out of `pipeline-auto` a
 
 ## 状态
 
-当前分支 `feat/handoff-panel` 的实现状态：
+当前版本 `v0.2.0`，面向 OpenCode v2（`@opencode/plugin` 2.4.x）：
 
 - 已实现 `session_handoff` 工具（9 字段校验、幂等去重、创建会话并写入 `metadata.handoff`）。
+- 已实现只读工具 `handoff_status` / `session_status`，用于查看交棒树和单个会话状态。
 - 已实现 RPC `Handoff.graph` / `Handoff.subagents`。
 - 面板已按 `tmp/ux-design.md` 实现：垂直交棒树、根到当前的默认展开、兄弟/下游显示、`▾` 展开收起、当前节点高亮与自动定位、subagent 列表（前 5 条 / 查看全部，按创建时间从早到晚）、幽灵节点、跨 worktree 标记、加载失败保留旧树、键盘上下与展开/跳转。
 - 切换会话时自动打开右侧面板并选中「交棒树」；树顶有状态点图例（运行中 / 空闲 / 失败 / 已删除）。运行中的蓝点会向外脉冲光晕；会话自身空闲但仍有子代理在跑时，父会话卡片也显示为运行中。
@@ -25,6 +26,7 @@ An OpenCode v2 plugin that moves manual session handoff out of `pipeline-auto` a
 ## 安装
 
 ```sh
+git clone https://github.com/xiaohui-zhangxh/oc-plugin-handoff.git ~/Codes/oc-plugin-handoff
 ln -sfn ~/Codes/oc-plugin-handoff ~/.config/opencode/plugins/handoff
 ```
 
@@ -57,3 +59,7 @@ bun test        # 树计算与 handoff RPC
 ## 任务书
 
 设计细节见 `tmp/task.md` 与 `tmp/ux-design.md`。
+
+## License
+
+MIT，见 [LICENSE](LICENSE)。
