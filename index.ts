@@ -704,6 +704,47 @@ export default Plugin.define({
 
     await ctx.tool.transform((editor) => {
       editor.add({
+        name: "handoff_status",
+        description: "Read the handoff graph for a session.",
+        input: {
+          type: "object",
+          properties: { sessionID: { type: "string" } },
+          additionalProperties: false,
+        },
+        execute: async (input, context) => {
+          const args = input as { sessionID?: string }
+          const sessionID = args.sessionID ?? context.sessionID
+          const graph = await buildGraph(ctx, sessionID)
+          return { content: JSON.stringify({ graph }) }
+        },
+      })
+
+      editor.add({
+        name: "session_status",
+        description: "Read one session's status, outcome, timing and handoff metadata.",
+        input: {
+          type: "object",
+          properties: { sessionID: { type: "string" } },
+          required: ["sessionID"],
+          additionalProperties: false,
+        },
+        execute: async (input) => {
+          const { sessionID } = input as { sessionID: string }
+          const info = (await ctx.session.get({ sessionID }).catch(() => undefined)) as SessionInfo | undefined
+          if (!info) throw new Error(`session not found: ${sessionID}`)
+          return {
+            content: JSON.stringify({
+              sessionID,
+              status: statusOf(info),
+              outcome: info.outcome ?? null,
+              time: info.time ?? {},
+              metadataHandoff: info.metadata?.handoff ?? null,
+            }),
+          }
+        },
+      })
+
+      editor.add({
         name: "session_handoff",
         description:
           "Hand off the current work to a new build session using a generic handoff file. Use for manual mid-task handoff; not for /pipeline Phase A->B.",
