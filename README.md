@@ -6,7 +6,7 @@ An OpenCode v2 plugin that moves manual session handoff out of `pipeline-auto` a
 
 ## 状态
 
-当前版本 `v0.2.0`，面向 OpenCode v2（`@opencode/plugin` 2.4.x）：
+当前版本 `v0.2.1`，面向 OpenCode v2（`@opencode/plugin` 2.4.x）：
 
 - 已实现 `session_handoff` 工具（9 字段校验、幂等去重、创建会话并写入 `metadata.handoff`）。
 - 已实现只读工具 `handoff_status` / `session_status`，用于查看交棒树和单个会话状态。

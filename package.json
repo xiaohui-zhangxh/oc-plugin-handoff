@@ -1,6 +1,6 @@
 {
   "name": "oc-plugin-handoff",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "OpenCode v2 plugin: manual session handoff and a handoff tree side panel",
   "license": "MIT",
