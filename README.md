@@ -37,7 +37,7 @@ ln -sfn ~/Codes/oc-plugin-handoff ~/.config/opencode/plugins/handoff
 ```sh
 npm install
 npm run build   # 产出 gui-experimental.cjs
-bun test        # src/view.ts 的树计算测试
+bun test        # 树计算与 handoff RPC
 ```
 
 数据模型：交棒关系写在子会话的 `metadata.handoff`，不改 `parentID`：
