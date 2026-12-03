@@ -267,25 +267,9 @@ export default Plugin.define({
       return ctx.t("status.idle.hint")
     }
 
-    // Switching sessions should keep the handoff tree in view: open the side region and select this
-    // panel for the newly routed session. Closing it while staying in the same session is respected;
-    // routing away and back opens it again. `autoFor` stops the state change caused by opening from
-    // running the effect a second time.
-    let autoFor = ""
-    createEffect(() => {
-      // Read the active tab rather than sessions.current(): a brand-new window may have its tabs
-      // opened by the gather flow before the screen has routed a current session.
-      const session = ctx.tabs.list().find((tab) => tab.active)?.session
-      if (!session || autoFor === session.key) return
-      autoFor = session.key
-      const state = ctx.layout.state(key, session)
-      if (state === "visible") return
-      // `toggle` is the reliable first open: `list` only reports the tab once it is stored, so
-      // `open` can be rejected for a tab the panel has never listed. Use `open` only to select an
-      // existing tab.
-      if (state === "closed") ctx.layout.toggle(key, session)
-      else ctx.layout.open(key, session, { tab: "select" })
-    })
+    // No effect opens this panel when the active session changes. The app stores side-panel tabs
+    // per session, so switching restores whatever the user last chose there; an automatic open
+    // would replace it and steal the panel from another plugin such as the subagent timeline.
 
     // A new app window's plugin instance claims the staged list once and opens each session as a tab.
     // Existing windows only run this at app start; on a normal gather the list is staged afterwards, so
