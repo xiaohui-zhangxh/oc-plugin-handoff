@@ -6,9 +6,10 @@ An OpenCode v2 plugin that moves manual session handoff out of `pipeline-auto` a
 
 ## 状态
 
-当前版本 `v0.2.1`，面向 OpenCode v2（`@opencode/plugin` 2.4.x）：
+当前版本 `v0.3.0`，面向 OpenCode v2（`@opencode/plugin` 2.4.x）：
 
 - 已实现 `session_handoff` 工具（9 字段校验、幂等去重、创建会话并写入 `metadata.handoff`）。
+- 已实现完成回报：子会话把结构化结果写到 `metadata.handoff.result`，插件用 `experimental.idle` + `session.execution.failed/interrupted` 自动通知父会话，结果 hash 去重，不做定时巡检。
 - 已实现只读工具 `handoff_status` / `session_status`，用于查看交棒树和单个会话状态。
 - 已实现 RPC `Handoff.graph` / `Handoff.subagents`。
 - 面板已按 `tmp/ux-design.md` 实现：垂直交棒树、根到当前的默认展开、兄弟/下游显示、`▾` 展开收起、当前节点高亮与自动定位、subagent 列表（前 5 条 / 查看全部，按创建时间从早到晚）、幽灵节点、跨 worktree 标记、加载失败保留旧树、键盘上下与展开/跳转。
@@ -22,6 +23,37 @@ An OpenCode v2 plugin that moves manual session handoff out of `pipeline-auto` a
 - 关联会话若已在当前窗口的标签页中打开，卡片标题右侧显示一个浅灰标签页图标，点击可直接关闭该标签页；当前会话不重复显示（已有「当前」徽标）。判断用官方 `ctx.tabs.list()`，关闭标签页后图标立即消失。
 - 会话标题栏有「关联交棒」按钮（也可用 `/handoff-link`）：选择上游会话后把当前会话写回 `metadata.handoff`，可替换或解除。截图里的会话标签右键菜单没有插件插槽，所以入口放在标题栏和命令里。
 - 「整理到新窗口」会把当前树的所有关联会话暂存，然后提示你按 `⌘⇧N`（Windows/Linux 为 `Ctrl+Shift+N`）新建窗口；新窗口里的插件会自动把这些会话打开成标签页。桌面端支持多窗口，但插件 SDK 没有创建窗口的 API，`window.new` 是原生菜单 action，不是可由 `ctx.commands.run` 执行的命令，所以无法做到完全零按键。
+
+## 完成回报（v0.3）
+
+`session_handoff` 创建子会话时，会在 handoff 文件旁边生成一个结果路径：
+
+```text
+<handoff>.result-<child-session-id>.md
+```
+
+并把路径写进子会话的 `metadata.handoff.result`；prompt 里要求子会话结束前必须写：
+
+```md
+# handoff result
+- status: done | blocked | needs_review | failed
+- head: <commit sha or none>
+- pr: <PR url or none>
+- tests: <commands + result>
+- artifacts: <paths>
+- blocked: <reason or none>
+- next: <one action>
+```
+
+插件注册 `ctx.session.hook("experimental.idle", ...)`：
+
+- 只在 handoff 子会话、`background.length === 0`、结果文件存在时回报父会话；
+- 同一个结果 hash 只回报一次，返修后结果文件变化才再次回报；
+- idle 时没有结果文件不回报（可能只是停在等用户输入），失败 / 中断仍回报；
+- 另监听 `session.execution.failed` / `session.execution.interrupted`，失败 / 中断也能回报；
+- 不使用定时器，不做全局巡检；父会话不在时只写 `ctx.storage` 并记录日志。
+
+注意：`experimental.idle` 是实验 API，且不会在 interruption / failure 后触发；失败路径靠上面的 execution 事件兜底。改动后需要重载桌面端窗口才生效。
 
 ## 安装
 
@@ -49,7 +81,8 @@ bun test        # 树计算与 handoff RPC
   "handoff": {
     "parent": "ses_abc123",
     "kind": "handoff",
-    "at": 1796180000000
+    "at": 1796180000000,
+    "result": "/repo/tmp/handoff/task.result-ses_child.md"
   }
 }
 ```

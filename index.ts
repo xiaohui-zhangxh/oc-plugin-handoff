@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import { access, readFile } from "node:fs/promises"
 import { basename, resolve } from "node:path"
 import { Handoff, type CandidatesResult, type ForkResult, type HandoffGraph, type HandoffKind, type HandoffNode, type HandoffStatus, type LinkResult, type StageWindowInput, type StageWindowResult, type SubagentList, type TagResult, type UnlinkResult, type WindowGroup } from "./rpc"
+import { parseResultStatus, resultHash, resultPathFor, type HandoffResultStatus } from "./src/report"
 
 const KEYS = ["goal", "state", "done", "todo", "branch", "worktree", "acceptance", "forbidden", "next"] as const
 
@@ -13,6 +14,7 @@ type HandoffState = {
   prompted: boolean
   contentHash: string
   title?: string
+  resultPath?: string
 }
 
 type HandoffMeta = {
@@ -20,7 +22,18 @@ type HandoffMeta = {
   kind?: HandoffKind
   at?: number
   tag?: string
+  /** 子会话必须写的结果文件；由 session_handoff 生成，完成回报按它读取。 */
+  result?: string
 }
+
+type HandoffReport = {
+  hash: string
+  at: number
+  parent: string
+  status: HandoffResultStatus
+}
+
+type SessionMetadata = NonNullable<Parameters<Plugin.Context["session"]["update"]>[0]["metadata"]>
 
 type SessionInfo = {
   id: string
@@ -119,11 +132,26 @@ function firstHeading(md: string): string | null {
   return match ? match[1].trim() : null
 }
 
-function handoffText(handoff: string, next: string): string {
+function handoffText(handoff: string, next: string, resultPath: string): string {
   return [
     `读取 handoff：${handoff}`,
     `先复述 goal / state / todo，再继续：${next}`,
     `不要重复已完成；遇到边界停下并说明；用中文汇报进度和结论；代码、命令、路径、标识符保留原文。`,
+    "",
+    "结束前（完成 / 阻塞 / 需要评审都算结束）必须写结果文件：",
+    resultPath,
+    "格式：",
+    "```md",
+    "# handoff result",
+    "- status: done | blocked | needs_review | failed",
+    "- head: <commit sha or none>",
+    "- pr: <PR url or none>",
+    "- tests: <commands + result>",
+    "- artifacts: <paths>",
+    "- blocked: <reason or none>",
+    "- next: <one action>",
+    "```",
+    "只写聊天消息、不写结果文件，父会话收不到完成回报。",
   ].join("\n")
 }
 
@@ -147,6 +175,7 @@ function metaOf(info: SessionInfo): HandoffMeta {
     kind: record.kind === "pipeline" ? "pipeline" : record.kind === "handoff" ? "handoff" : undefined,
     at: typeof record.at === "number" ? record.at : undefined,
     tag: typeof record.tag === "string" && record.tag ? record.tag : undefined,
+    result: typeof record.result === "string" && record.result ? record.result : undefined,
   }
 }
 
@@ -177,6 +206,119 @@ function runningSessions(map: Map<string, SessionInfo>): Set<string> {
 
 function titleOf(info: SessionInfo): string {
   return info.title?.trim() || info.agent || info.id
+}
+
+function readReport(value: unknown): HandoffReport | null {
+  if (typeof value !== "string") return null
+  try {
+    const parsed = JSON.parse(value) as Partial<HandoffReport>
+    if (typeof parsed.hash !== "string" || typeof parsed.parent !== "string") return null
+    if (typeof parsed.at !== "number" || typeof parsed.status !== "string") return null
+    return parsed as HandoffReport
+  } catch {
+    return null
+  }
+}
+
+async function resultPathOf(ctx: Plugin.Context, sessionID: string, meta: HandoffMeta): Promise<string | null> {
+  if (meta.result) return meta.result
+  const fallback = await ctx.storage.get(`handoff-result:${sessionID}`)
+  return typeof fallback === "string" && fallback ? fallback : null
+}
+
+/**
+ * 子会话结束 → 给父会话发一条结构化消息。只在结果文件存在（或明确报告缺失）时发；
+ * 同一个结果 hash 只发一次，返修后结果文件变化才再次回报。
+ */
+async function reportHandoff(
+  ctx: Plugin.Context,
+  sessionID: string,
+  source: "idle" | "failed" | "interrupted",
+  detail?: string,
+): Promise<void> {
+  const info = (await ctx.session.get({ sessionID }).catch(() => undefined)) as SessionInfo | undefined
+  if (!info || info.parentID) return
+  const meta = metaOf(info)
+  if (!meta.parent || meta.parent === sessionID) return
+
+  const resultPath = await resultPathOf(ctx, sessionID, meta)
+  if (!resultPath) return
+
+  let content = ""
+  let missing = false
+  try {
+    content = await readFile(resultPath, "utf8")
+  } catch {
+    missing = true
+  }
+  // idle 但没写结果文件，可能只是停在等用户输入；不当作完成，避免误报。
+  if (source === "idle" && missing) return
+  if (missing) content = `（没有找到结果文件：${resultPath}）`
+
+  let status: HandoffResultStatus = "needs_review"
+  if (source === "failed") {
+    status = "failed"
+  } else if (source === "interrupted") {
+    status = "blocked"
+  } else if (content) {
+    status = parseResultStatus(content)
+    if (status === "unknown") status = "needs_review"
+  }
+
+  const hash = resultHash([source, detail ?? "", content].join("\0"))
+  const key = `handoff-report:${sessionID}`
+  const prior = readReport(await ctx.storage.get(key))
+  if (prior?.hash === hash) return
+
+  const header = status === "done"
+    ? "[handoff 完成]"
+    : status === "blocked"
+      ? "[handoff 阻塞]"
+      : status === "failed"
+        ? "[handoff 失败]"
+        : "[handoff 待确认]"
+  const body = content.length > 3000 ? `${content.slice(0, 3000)}\n…（已截断，完整内容见结果文件）` : content
+  const lines = [
+    `${header} 子会话「${titleOf(info)}」(${sessionID}) 已结束。`,
+    detail ? `原因：${detail}` : "",
+    `结果文件：${resultPath}`,
+    "",
+    body,
+    "",
+    `父会话：${meta.parent}。请据此决定下一棒；不要重复该子会话的工作。`,
+  ].filter(Boolean)
+
+  try {
+    await ctx.session.prompt({ sessionID: meta.parent, text: lines.join("\n") })
+  } catch (error) {
+    console.error("[handoff] report to parent failed", errorText(error))
+    return
+  }
+  await ctx.storage.set(key, JSON.stringify({ hash, at: Date.now(), parent: meta.parent, status }))
+}
+
+/** idle 钩子不覆盖失败 / 中断；这两个事件单独监听，避免失败时父会话永远收不到消息。 */
+async function pumpExecutionEvents(ctx: Plugin.Context, stopped: { value: boolean }): Promise<void> {
+  try {
+    for await (const raw of ctx.event.subscribe({
+      types: ["session.execution.failed", "session.execution.interrupted"],
+    })) {
+      if (stopped.value) return
+      const event = raw as unknown as {
+        type: string
+        data?: { sessionID?: string; error?: { message?: string }; reason?: string }
+      }
+      const sessionID = event.data?.sessionID
+      if (!sessionID) continue
+      if (event.type === "session.execution.failed") {
+        await reportHandoff(ctx, sessionID, "failed", event.data?.error?.message ?? "execution failed")
+      } else {
+        await reportHandoff(ctx, sessionID, "interrupted", `interrupted: ${event.data?.reason ?? "unknown"}`)
+      }
+    }
+  } catch (error) {
+    if (!stopped.value) console.error("[handoff] execution event pump failed", errorText(error))
+  }
 }
 
 function created(info: SessionInfo): number {
@@ -577,11 +719,11 @@ async function buildUnlink(ctx: Plugin.Context, sessionID: string): Promise<Unli
   delete rest.parent
   delete rest.kind
   delete rest.at
-  const metadata = { ...info.metadata }
+  const metadata = { ...info.metadata } as Record<string, unknown>
   if (Object.keys(rest).length > 0) metadata.handoff = rest
   else delete metadata.handoff
   try {
-    await ctx.session.update({ sessionID: info.id, metadata })
+    await ctx.session.update({ sessionID: info.id, metadata: metadata as SessionMetadata })
   } catch (error) {
     return { ok: false, error: errorText(error) }
   }
@@ -601,11 +743,11 @@ async function buildTag(ctx: Plugin.Context, sessionID: string, tag: string): Pr
   if (value) handoff.tag = value
   else delete handoff.tag
 
-  const metadata = { ...(info.metadata ?? {}) }
+  const metadata = { ...(info.metadata ?? {}) } as Record<string, unknown>
   if (Object.keys(handoff).length > 0) metadata.handoff = handoff
   else delete metadata.handoff
   try {
-    await ctx.session.update({ sessionID: info.id, metadata })
+    await ctx.session.update({ sessionID: info.id, metadata: metadata as SessionMetadata })
   } catch (error) {
     return { ok: false, error: errorText(error) }
   }
@@ -654,6 +796,20 @@ async function buildSubagents(ctx: Plugin.Context, sessionID: string, limit: num
 export default Plugin.define({
   id: "handoff",
   async setup(ctx) {
+    const stopped = { value: false }
+    let idle: { dispose: () => Promise<void> } | undefined
+    try {
+      idle = await ctx.session.hook("experimental.idle", async (input) => {
+        if (input.background.length > 0) return
+        await reportHandoff(ctx, input.sessionID, "idle").catch((error) => {
+          console.error("[handoff] idle report failed", errorText(error))
+        })
+      })
+    } catch (error) {
+      console.error("[handoff] idle hook registration failed", errorText(error))
+    }
+    void pumpExecutionEvents(ctx, stopped)
+
     await ctx.rpc.register(Handoff, {
       graph: async (input) => {
         const { sessionID } = input as { sessionID?: string }
@@ -817,18 +973,42 @@ export default Plugin.define({
             }
           }
 
+          const resultPath = prior?.resultPath ?? resultPathFor(args.handoff, sessionID)
+          const current = (await ctx.session.get({ sessionID }).catch(() => undefined)) as SessionInfo | undefined
+          const currentMeta = current ? metaOf(current) : {}
+          try {
+            await ctx.session.update({
+              sessionID,
+              metadata: {
+                ...(current?.metadata ?? {}),
+                handoff: {
+                  ...currentMeta,
+                  parent: currentMeta.parent ?? context.sessionID,
+                  kind: currentMeta.kind ?? "handoff",
+                  at: currentMeta.at ?? Date.now(),
+                  result: resultPath,
+                },
+              },
+            })
+          } catch (error) {
+            // 元数据写失败时仍把路径写进 storage，idle 回报可以走 fallback。
+            console.error("[handoff] result metadata update failed", errorText(error))
+          }
+          await ctx.storage.set(`handoff-result:${sessionID}`, resultPath)
+
           const state: HandoffState = {
             sessionID,
             prompted: false,
             contentHash: result.hash,
             title,
+            resultPath,
           }
           await ctx.storage.set(key, JSON.stringify(state))
 
           try {
             await ctx.session.prompt({
               sessionID,
-              text: `${handoffText(args.handoff, next)}\n\n发起交棒的 session：${context.sessionID}`,
+              text: `${handoffText(args.handoff, next, resultPath)}\n\n发起交棒的 session：${context.sessionID}`,
             })
           } catch (error) {
             const message = errorText(error)
@@ -844,5 +1024,10 @@ export default Plugin.define({
         },
       })
     })
+
+    return async () => {
+      stopped.value = true
+      await idle?.dispose()
+    }
   },
 })
