@@ -45,6 +45,8 @@ An OpenCode v2 plugin that moves manual session handoff out of `pipeline-auto` a
 - next: <one action>
 ```
 
+prompt 同时约定归集流程：除非 handoff 明确要求，子会话不单独开 PR、不 push/合并 `main`、不停在「要不要开 PR」；完成代码后提交到自己的功能分支并在结果里写清 `head` 与测试，父会话负责合进归集分支/PR。父会话判断完成后会发收尾确认，子会话只需回复「收到」。
+
 插件注册 `ctx.session.hook("experimental.idle", ...)`：
 
 - 只在 handoff 子会话、`background.length === 0`、结果文件存在时回报父会话；
