@@ -49,7 +49,7 @@ prompt 同时约定归集流程：除非 handoff 明确要求，子会话不单�
 
 插件注册 `ctx.session.hook("experimental.idle", ...)`：
 
-- 只在 handoff 子会话、`background.length === 0`、结果文件存在时回报父会话；
+- 只在 handoff 子会话、结果文件存在时回报父会话；即使子会话还留着后台进程（如未停的 `bin/dev`），结果文件已写好也会回传；
 - 同一个结果 hash 只回报一次，返修后结果文件变化才再次回报；
 - idle 时没有结果文件不回报（可能只是停在等用户输入），失败 / 中断仍回报；
 - 另监听 `session.execution.failed` / `session.execution.interrupted`，失败 / 中断也能回报；

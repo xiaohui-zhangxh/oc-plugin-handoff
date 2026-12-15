@@ -138,6 +138,7 @@ function handoffText(handoff: string, next: string, resultPath: string): string 
     `先复述 goal / state / todo，再继续：${next}`,
     `不要重复已完成；遇到边界停下并说明；用中文汇报进度和结论；代码、命令、路径、标识符保留原文。`,
     "归集/PR：按 handoff 与 next 执行；除非 handoff 明确要求，不要单独开 PR、不要 push/合并 main、不要停在「要不要开 PR」。完成代码后提交到自己的功能分支，在结果文件写清 head 与测试即可，父会话负责归集到归集分支/PR。",
+    "结束前停掉自己启动的长驻进程（如 ./bin/dev 用 ./bin/stop-dev 停掉），不要留后台进程挂着；否则会话不会进入空闲，完成回传会延迟。",
     "父会话确认完成后可能发收尾确认；收到只需回复「收到」，不要再做任何动作。",
     "",
     "结束前（完成 / 阻塞 / 需要评审都算结束）必须写结果文件：",
@@ -802,7 +803,8 @@ export default Plugin.define({
     let idle: { dispose: () => Promise<void> } | undefined
     try {
       idle = await ctx.session.hook("experimental.idle", async (input) => {
-        if (input.background.length > 0) return
+        // 原先 background 非空直接 return；子会话常把 ./bin/dev 留在后台，导致写完结果也不回传。
+        // reportHandoff 只在结果文件存在时回报，没有结果文件直接忽略，不会误报。
         await reportHandoff(ctx, input.sessionID, "idle").catch((error) => {
           console.error("[handoff] idle report failed", errorText(error))
         })
