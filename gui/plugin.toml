@@ -1,0 +1,7 @@
+id = "handoff"
+name = "Handoff tree"
+version = "0.4.0"
+contract = "1.21"
+description = "Manual session handoff and a handoff tree side panel"
+entry = "init.js"
+capabilities = ["server-write"]
