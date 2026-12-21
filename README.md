@@ -6,7 +6,7 @@ An OpenCode v2 plugin that moves manual session handoff out of `pipeline-auto` a
 
 ## 状态
 
-当前版本 `v0.4.0`，面向 OpenCode v2（`@opencode/plugin` 2.4.3+，桌面端 2.6.0+ 的 Psychoscript GUI）：
+当前版本 `v0.5.0`，面向 OpenCode v2（`@opencode/plugin` 2.4.3+，桌面端 2.6.0+ 的 Psychoscript GUI）：
 
 - 已实现 `session_handoff` 工具（9 字段校验、幂等去重、创建 fork 分身会话并写入 `metadata.handoff` 与继续链 pointer）。
 - 交棒/接棒按「分身继续工作（fork）」处理：新 fork 会话不需要写结果文件、不向旧会话回传完成结果；旧式派单子会话的完成回报仍保留，并在原回报对象已交棒时转交最新继续会话（更新子会话 `reportTo` 路由）。
