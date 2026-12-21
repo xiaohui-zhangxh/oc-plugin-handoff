@@ -40,14 +40,13 @@ An OpenCode v2 plugin that moves manual session handoff out of `pipeline-auto` a
 ## 继续链与子单回执改路
 
 - 交棒成功时在**旧会话** `metadata.handoff.continuation = { to, at }` 写旧 → 新 pointer（手动 `session_handoff` 与自动接棒都会写；旧版自动接棒只写 `autoHandoff.to`，读取时兼容）。沿 pointer 递归可找到最新继续会话（带环和缺失保护）。
-- 旧会话同时写入 OpenCode core 认得的 `metadata.codemodeAgent = { childID: 旧会话id, structured: false, closed: true }`（closed worker 标记），让 core 的子代理完成投递跳过已交棒的旧会话，不再向它投递通知或唤醒它。
+- 只写插件自己的 `metadata.handoff.continuation`；**不写** core 的 `metadata.codemodeAgent` closed worker 标记（实测它会让 OpenCode `requireOpen` 用 `Session.ClosedError` 拒绝旧会话的后续 prompt，返回 HTTP 409，用户看起来是「该会话发不出消息」）。
 - 插件 `reportHandoff` 来源：旧式子会话回传时从原回报对象沿继续链找到最新会话 L；回执发给 L，并把子会话 `metadata.handoff.reportTo = L` 改路，后续回传直接走新路由（若 L 以后又交棒，继续沿链追到更新会话）。旧父会话不会被唤醒；按结果 hash + 目标去重避免重复回报。
-- core subagent `background-result` 来源：插件监听 `experimental.job.updated`。当 subagent 作业结束且其 `sessionID`（原父会话）/子会话 `reportTo` 沿链指向新的继续会话时，读取子会话最后一条 assistant 文本，向最新继续会话投递 `<background-result kind="subagent">` 格式回执，并把子会话 `metadata.handoff.reportTo` 改路到该会话。
+- core subagent `background-result` 来源：**未自动改路**。插件 SDK 没有修改 core Job recovery `parentSessionID`/session `parentID` 的 API；曾尝试借用 core 的 `codemodeAgent.closed` 标记 + `experimental.job.updated` 转发，但实测该标记会让旧会话被 OpenCode 当成 closed worker 拒绝后续 prompt（HTTP 409），因此已移除：不再写 closed 标记、不再监听 `experimental.job.updated` 转发 subagent 回执，core 子代理回执按 OpenCode 原生路由投递给原父会话。
 - **未覆盖 / 限制**：
-  - 插件 SDK 没有修改 core Job recovery `parentSessionID` 或 session `parentID` 的 API，因此 `background-result` 改路不是修改 core 原生路由，而是「旧会话 closed worker 标记（阻止 core 投递/唤醒）+ `experimental.job.updated` 事件转发」的组合，依赖 core 当前识别 `codemodeAgent.closed` 与发出 `experimental.job.updated` 的行为；这两项属 core 内部契约，升级 OpenCode 后需回归测试。
   - 已交棒且没有 continuation pointer 的旧会话无法改路；旧会话 `metadata` 写入失败时无法阻止 core 向它投递。
   - 插件 storage 去重只在当前插件实例/持久化 storage 生效；重启窗口期间若有已在飞回执且事件丢失，可能需要人工查看子会话。
-  - 仅在子代理结束事件到达且目标会话存在时转发；子会话已被删除、消息解码失败或没有 assistant 文本时用简短兜底文本，不重放原始工具输出。
+  - core subagent `background-result` 若要改路到最新继续会话，需 OpenCode core 提供可路由的父会话/job 接口或非封闭 prompt 的 inactive 标记；当前不通过改旧会话 metadata 压制。
 
 ## 安装
 
@@ -90,8 +89,7 @@ bun test        # 树计算、handoff RPC、自动接棒压缩拦截、继续链
   "handoff": {
     "continuation": { "to": "ses_child", "at": 1796180000000 },
     "autoHandoff": { "to": "ses_child", "at": 1796180000000 }
-  },
-  "codemodeAgent": { "childID": "ses_abc123", "structured": false, "closed": true }
+  }
 }
 ```
 
@@ -107,7 +105,7 @@ MIT，见 [LICENSE](LICENSE)。
 
 ## 自动接棒（压缩触发时拦截并直接交棒）
 
-在 `opencode.json` 用对象形式加载 handoff 插件并配置 `options.autoHandoff`。插件用 `ctx.session.hook("compaction", ...)` 在上下文压缩请求准备阶段拦截：`session.compaction.ended` 记录已完成压缩次数，当「已完成次数 + 1 >= afterCompactions」时给 `event.result` 填入本地占位 summary（无需调用摘要模型），立即创建干净的新 fork 会话、发恢复 prompt、把旧会话 `archived: true` 并写入 `metadata.handoff.autoHandoff` / `continuation` / closed worker 标记，然后中断旧会话，避免先压缩再等空闲浪费 token。回滚保护：创建/发 prompt 失败时删除 `event.result` 和临时 marker、移除新会话并清除拦截标记，让旧会话继续正常压缩。
+在 `opencode.json` 用对象形式加载 handoff 插件并配置 `options.autoHandoff`。插件用 `ctx.session.hook("compaction", ...)` 在上下文压缩请求准备阶段拦截：`session.compaction.ended` 记录已完成压缩次数，当「已完成次数 + 1 >= afterCompactions」时给 `event.result` 填入本地占位 summary（无需调用摘要模型），立即创建干净的新 fork 会话、发恢复 prompt、把旧会话 `archived: true` 并写入 `metadata.handoff.autoHandoff` / `continuation`（不写 core closed worker 标记），然后中断旧会话，避免先压缩再等空闲浪费 token。回滚保护：创建/发 prompt 失败时删除 `event.result` 和临时 marker、移除新会话并清除拦截标记，让旧会话继续正常压缩。
 
 ```jsonc
 {
@@ -135,7 +133,7 @@ MIT，见 [LICENSE](LICENSE)。
 
 - 计数保存在插件 storage，按会话记录最近一次压缩事件去重（被拦截的压缩 ended 事件不重复计数）；只对顶层会话（非 subagent 子会话）、未归档且未交棒过的会话生效。
 - 自动新会话标题带「· 自动续接」，`metadata.handoff` 指向旧会话并带 `fork: true`；提示词说明旧会话在压缩触发时已立即停止、可能正做到一半，要求先检查 `git status` / 未提交改动、任务目录文件，再读当前工作区根 `AGENTS.md` 及其指向的规则、设计文档与 `resumeFiles` / 目录规则说明（缺省提示读 `task.md` / `handoff.md`），最后复述状态并待命。
-- 旧会话完成后写 `metadata.handoff.autoHandoff` / `continuation`、`codemodeAgent.closed`、置 `archived: true`，并调用 `ctx.session.interrupt` 停止旧会话；`session_status` 返回当前 `compactions` 计数。
+- 旧会话完成后写 `metadata.handoff.autoHandoff` / `continuation`、置 `archived: true`，并调用 `ctx.session.interrupt` 停止旧会话（不写 `codemodeAgent.closed`）；`session_status` 返回当前 `compactions` 计数。
 - 空闲钩子保留兜底：若旧版本/配置变化导致已完成计数已 `>= afterCompactions`，在会话空闲时仍按旧方式自动接棒一次（不中断）。
 - 拦截发生在 OpenCode `compaction` 请求钩子（含自动压缩与背景预摘要请求，按阈值触发）；若 `compaction` 配置关闭自动压缩或模型使用 native compaction，则不会触发该 hook。
 - `directoryRules` 按最长目录前缀匹配，避免把某项目的台账路径带到其他项目。

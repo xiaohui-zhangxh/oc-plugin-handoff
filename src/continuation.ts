@@ -11,15 +11,6 @@ export type ContinuationInput = {
   at: number
 }
 
-export type SubagentNoticeInput = {
-  oldParentID: string
-  targetID: string
-  childID: string
-  status: string
-  description: string
-  body: string
-}
-
 function isRecord(value: unknown): value is JsonRecord {
   return Boolean(value && typeof value === "object" && !Array.isArray(value))
 }
@@ -59,11 +50,8 @@ export function applyHandoffContinuation(
   const base: JsonRecord = isRecord(metadata) ? { ...metadata } : {}
   const handoff = handoffFields(metadata)
   handoff.continuation = { to: input.to, at: input.at }
-  const marker =
-    isRecord(base.codemodeAgent) && base.codemodeAgent.childID === input.from ? { ...base.codemodeAgent } : {}
-  // Core's hasInactiveWorkerAncestor treats this marker as a closed worker ancestor and drops
-  // delivery into the old parent instead of waking it; the plugin forwards job.updated receipts.
-  base.codemodeAgent = { ...marker, childID: input.from, structured: false, closed: true }
+  // Never touch core's codemodeAgent marker here: a closed worker makes requireOpen reject prompts
+  // (HTTP 409) on the old session, so handing off must only write plugin-owned handoff metadata.
   base.handoff = handoff
   return base
 }
@@ -93,43 +81,4 @@ export async function resolveLatestContinuation(
     current = next
   }
   return current
-}
-
-function textParts(message: unknown): string {
-  if (!isRecord(message) || message.type !== "assistant" || !Array.isArray(message.content)) return ""
-  return message.content
-    .filter((part): part is JsonRecord => isRecord(part) && part.type === "text" && typeof part.text === "string")
-    .map((part) => (part.text as string).trim())
-    .filter(Boolean)
-    .join("\n\n")
-}
-
-export function lastAssistantText(messages: unknown): string {
-  if (!Array.isArray(messages)) return ""
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const text = textParts(messages[index])
-    if (text) return text
-  }
-  return ""
-}
-
-export function subagentFallbackBody(status: string): string {
-  if (status === "cancelled") return "Subagent cancelled"
-  if (status === "completed") return "Subagent completed without a text response."
-  return "Subagent failed"
-}
-
-function escapeAttribute(value: string): string {
-  return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
-}
-
-export function formatSubagentRerouteNotice(input: SubagentNoticeInput): string {
-  const body = input.body || subagentFallbackBody(input.status)
-  return [
-    `[子代理回执改路] 原会话 ${input.oldParentID} 已交棒，以下回执转交给最新继续会话 ${input.targetID}；该子代理以后的回执也走这条新路由。`,
-    "",
-    `<background-result kind="subagent" sessionID="${escapeAttribute(input.childID)}" state="${escapeAttribute(input.status)}" description="${escapeAttribute(input.description)}">`,
-    body,
-    "</background-result>",
-  ].join("\n")
 }

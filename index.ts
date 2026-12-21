@@ -4,7 +4,7 @@ import { access, readFile } from "node:fs/promises"
 import { basename, resolve } from "node:path"
 import { Handoff, type CandidatesResult, type ForkResult, type HandoffGraph, type HandoffKind, type HandoffNode, type HandoffStatus, type LinkResult, type StageWindowInput, type StageWindowResult, type SubagentList, type TagResult, type UnlinkResult, type WindowGroup } from "./rpc"
 import { createAutoHandoffManager, parseAutoHandoffOptions, type AutoHandoffCompactionEvent, type AutoHandoffHost, type AutoHandoffManager, type AutoHandoffSession } from "./src/auto-handoff"
-import { applyHandoffContinuation, continuationTarget, formatSubagentRerouteNotice, isForkContinuation, lastAssistantText, reportToTarget, resolveLatestContinuation, subagentFallbackBody, withReportRoute } from "./src/continuation"
+import { applyHandoffContinuation, continuationTarget, isForkContinuation, resolveLatestContinuation, withReportRoute } from "./src/continuation"
 import { handoffForkText } from "./src/handoff-prompts"
 import { parseResultStatus, resultHash, type HandoffResultStatus } from "./src/report"
 
@@ -40,15 +40,6 @@ type HandoffReport = {
   status: HandoffResultStatus
 }
 
-type SubagentJobInfo = {
-  kind?: string
-  status?: string
-  sessionID?: string
-  childSessionID?: string
-  description?: string
-  title?: string
-  time?: { started?: number; completed?: number }
-}
 
 type SessionMetadata = NonNullable<Parameters<Plugin.Context["session"]["update"]>[0]["metadata"]>
 
@@ -428,70 +419,6 @@ async function pumpCompactionEvents(
     }
   } catch (error) {
     if (!stopped.value) console.error("[handoff] compaction event pump failed", errorText(error))
-  }
-}
-
-async function forwardSubagentReport(ctx: Plugin.Context, info: SubagentJobInfo): Promise<void> {
-  if (info.kind !== "subagent" || typeof info.sessionID !== "string" || typeof info.childSessionID !== "string") return
-  if (!info.status || info.status === "running") return
-  const oldParentID = info.sessionID
-  const childID = info.childSessionID
-  const child = await sessionInfo(ctx, childID)
-  const routeStart = reportToTarget(child?.metadata) ?? oldParentID
-  const target = await resolveLatestContinuation((id) => sessionInfo(ctx, id), routeStart)
-  if (!target || target === oldParentID) return
-
-  const messages = await ctx.session.context({ sessionID: childID }).catch(() => [])
-  const text = lastAssistantText(messages)
-  const body = text || subagentFallbackBody(info.status)
-  const description = info.description?.trim() || info.title?.trim() || "Subagent"
-  const hash = resultHash([info.status, description, body, String(info.time?.completed ?? info.time?.started ?? "")].join("\0"))
-  const key = `handoff-subagent-forward:${childID}`
-  const prior = readReport(await ctx.storage.get(key))
-  if (prior?.hash === hash) return
-
-  const notice = formatSubagentRerouteNotice({
-    oldParentID,
-    targetID: target,
-    childID,
-    status: info.status,
-    description,
-    body,
-  })
-  try {
-    await ctx.session.prompt({ sessionID: target, text: notice })
-  } catch (error) {
-    console.error("[handoff] subagent receipt forward failed", errorText(error))
-    return
-  }
-  if (child && reportToTarget(child.metadata) !== target) {
-    try {
-      await updateSessionMetadata(ctx, childID, withReportRoute(child.metadata, target))
-    } catch (error) {
-      console.error("[handoff] subagent route metadata update failed", errorText(error))
-    }
-  }
-  await ctx.storage.set(key, JSON.stringify({ hash, at: Date.now(), parent: target, status: "done" }))
-}
-
-async function pumpSubagentJobEvents(ctx: Plugin.Context, stopped: { value: boolean }): Promise<void> {
-  try {
-    for await (const raw of ctx.event.subscribe({
-      types: ["experimental.job.updated"],
-    })) {
-      if (stopped.value) return
-      const event = raw as unknown as {
-        type: string
-        data?: { info?: SubagentJobInfo }
-      }
-      const info = event.data?.info
-      if (!info) continue
-      await forwardSubagentReport(ctx, info).catch((error) => {
-        console.error("[handoff] subagent job event failed", errorText(error))
-      })
-    }
-  } catch (error) {
-    if (!stopped.value) console.error("[handoff] job event pump failed", errorText(error))
   }
 }
 
@@ -997,7 +924,6 @@ export default Plugin.define({
     }
     void pumpExecutionEvents(ctx, stopped)
     void pumpCompactionEvents(ctx, stopped, autoHandoff)
-    void pumpSubagentJobEvents(ctx, stopped)
 
     await ctx.rpc.register(Handoff, {
       graph: async (input) => {

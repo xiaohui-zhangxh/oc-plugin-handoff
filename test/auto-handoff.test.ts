@@ -220,7 +220,7 @@ describe("auto handoff manager", () => {
       codemodeAgent?: Record<string, unknown>
     }
     expect(oldMetadata.handoff?.continuation).toMatchObject({ to: "ses_new_1", at: 123 })
-    expect(oldMetadata.codemodeAgent).toMatchObject({ childID: "ses_old", structured: false, closed: true })
+    expect(oldMetadata.codemodeAgent).toBeUndefined()
     expect(oldMetadata.handoff?.autoHandoff).toMatchObject({
       to: "ses_new_1",
       compactions: 2,

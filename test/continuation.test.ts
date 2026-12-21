@@ -2,18 +2,15 @@ import { describe, expect, test } from "bun:test"
 import {
   applyHandoffContinuation,
   continuationTarget,
-  formatSubagentRerouteNotice,
   isForkContinuation,
-  lastAssistantText,
   reportToTarget,
   resolveLatestContinuation,
-  subagentFallbackBody,
   withReportRoute,
 } from "../src/continuation"
 import { handoffForkText } from "../src/handoff-prompts"
 
 describe("continuation pointers", () => {
-  test("writes old → new continuation and marks the old session as a closed worker", () => {
+  test("writes old → new continuation without touching core's codemodeAgent marker", () => {
     const metadata = applyHandoffContinuation(
       { handoff: { parent: "ses_root", kind: "handoff", at: 10, tag: "work" }, other: true },
       { from: "ses_old", to: "ses_new", at: 123 },
@@ -26,8 +23,16 @@ describe("continuation pointers", () => {
       tag: "work",
       continuation: { to: "ses_new", at: 123 },
     })
-    expect(metadata.codemodeAgent).toEqual({ childID: "ses_old", structured: false, closed: true })
+    expect(metadata.codemodeAgent).toBeUndefined()
     expect(continuationTarget(metadata)).toBe("ses_new")
+  })
+
+  test("preserves an existing unrelated codemodeAgent marker", () => {
+    const metadata = applyHandoffContinuation(
+      { codemodeAgent: { childID: "ses_old", structured: true, kind: "agent" } },
+      { from: "ses_old", to: "ses_new", at: 123 },
+    )
+    expect(metadata.codemodeAgent).toEqual({ childID: "ses_old", structured: true, kind: "agent" })
   })
 
   test("falls back to legacy autoHandoff.to and reads reportTo", () => {
@@ -76,38 +81,5 @@ describe("fork handoff prompt", () => {
     expect(text).not.toContain("父会话负责归集")
     expect(text).not.toContain("父会话收不到完成回报")
     expect(text).not.toContain("结束前（完成 / 阻塞 / 需要评审都算结束）必须写结果文件")
-  })
-})
-
-describe("subagent receipt reroute helpers", () => {
-  test("extracts the last assistant text from session context messages", () => {
-    expect(
-      lastAssistantText([
-        { type: "user", content: [{ type: "text", text: "hi" }] },
-        { type: "assistant", content: [{ type: "tool", name: "read" }] },
-        { type: "assistant", content: [{ type: "text", text: "最终结果" }] },
-        { type: "tool", content: "raw tool output" },
-      ]),
-    ).toBe("最终结果")
-    expect(lastAssistantText([])).toBe("")
-    expect(lastAssistantText(null)).toBe("")
-  })
-
-  test("formats rerouted background-result notices", () => {
-    const notice = formatSubagentRerouteNotice({
-      oldParentID: "ses_old",
-      targetID: "ses_new",
-      childID: "ses_child",
-      status: "completed",
-      description: 'review "x"',
-      body: "done",
-    })
-    expect(notice).toContain("ses_old")
-    expect(notice).toContain("ses_new")
-    expect(notice).toContain('<background-result kind="subagent" sessionID="ses_child" state="completed" description="review &quot;x&quot;">')
-    expect(notice).toContain("done")
-    expect(subagentFallbackBody("cancelled")).toBe("Subagent cancelled")
-    expect(subagentFallbackBody("error")).toBe("Subagent failed")
-    expect(subagentFallbackBody("completed")).toContain("without a text response")
   })
 })
