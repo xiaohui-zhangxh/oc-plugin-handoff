@@ -3,7 +3,10 @@ import { createHash } from "node:crypto"
 import { access, readFile } from "node:fs/promises"
 import { basename, resolve } from "node:path"
 import { Handoff, type CandidatesResult, type ForkResult, type HandoffGraph, type HandoffKind, type HandoffNode, type HandoffStatus, type LinkResult, type StageWindowInput, type StageWindowResult, type SubagentList, type TagResult, type UnlinkResult, type WindowGroup } from "./rpc"
-import { parseResultStatus, resultHash, resultPathFor, type HandoffResultStatus } from "./src/report"
+import { createAutoHandoffManager, parseAutoHandoffOptions, type AutoHandoffCompactionEvent, type AutoHandoffHost, type AutoHandoffManager, type AutoHandoffSession } from "./src/auto-handoff"
+import { applyHandoffContinuation, continuationTarget, formatSubagentRerouteNotice, isForkContinuation, lastAssistantText, reportToTarget, resolveLatestContinuation, subagentFallbackBody, withReportRoute } from "./src/continuation"
+import { handoffForkText } from "./src/handoff-prompts"
+import { parseResultStatus, resultHash, type HandoffResultStatus } from "./src/report"
 
 const KEYS = ["goal", "state", "done", "todo", "branch", "worktree", "acceptance", "forbidden", "next"] as const
 
@@ -22,7 +25,11 @@ type HandoffMeta = {
   kind?: HandoffKind
   at?: number
   tag?: string
-  /** 子会话必须写的结果文件；由 session_handoff 生成，完成回报按它读取。 */
+  /** fork 分身：继续原会话工作，不向旧会话回报完成结果。 */
+  fork?: boolean
+  /** 旧式派单子会话的回报目标；原回报对象交棒后改路到最新继续会话。 */
+  reportTo?: string
+  /** 旧式派单子会话的结果文件；fork 不再生成。 */
   result?: string
 }
 
@@ -31,6 +38,16 @@ type HandoffReport = {
   at: number
   parent: string
   status: HandoffResultStatus
+}
+
+type SubagentJobInfo = {
+  kind?: string
+  status?: string
+  sessionID?: string
+  childSessionID?: string
+  description?: string
+  title?: string
+  time?: { started?: number; completed?: number }
 }
 
 type SessionMetadata = NonNullable<Parameters<Plugin.Context["session"]["update"]>[0]["metadata"]>
@@ -44,6 +61,7 @@ type SessionInfo = {
   location?: { directory?: string }
   metadata?: Record<string, unknown>
   outcome?: "succeeded" | "failed" | "interrupted"
+  archived?: boolean
   time?: { created?: unknown; updated?: unknown; busy?: unknown; idle?: unknown }
 }
 
@@ -132,32 +150,6 @@ function firstHeading(md: string): string | null {
   return match ? match[1].trim() : null
 }
 
-function handoffText(handoff: string, next: string, resultPath: string): string {
-  return [
-    `读取 handoff：${handoff}`,
-    `先复述 goal / state / todo，再继续：${next}`,
-    `不要重复已完成；遇到边界停下并说明；用中文汇报进度和结论；代码、命令、路径、标识符保留原文。`,
-    "归集/PR：按 handoff 与 next 执行；除非 handoff 明确要求，不要单独开 PR、不要 push/合并 main、不要停在「要不要开 PR」。完成代码后提交到自己的功能分支，在结果文件写清 head 与测试即可，父会话负责归集到归集分支/PR。",
-    "结束前停掉自己启动的长驻进程（如 ./bin/dev 用 ./bin/stop-dev 停掉），不要留后台进程挂着；否则会话不会进入空闲，完成回传会延迟。",
-    "父会话确认完成后可能发收尾确认；收到只需回复「收到」，不要再做任何动作。",
-    "",
-    "结束前（完成 / 阻塞 / 需要评审都算结束）必须写结果文件：",
-    resultPath,
-    "格式：",
-    "```md",
-    "# handoff result",
-    "- status: done | blocked | needs_review | failed",
-    "- head: <commit sha or none>",
-    "- pr: <PR url or none>",
-    "- tests: <commands + result>",
-    "- artifacts: <paths>",
-    "- blocked: <reason or none>",
-    "- next: <one action>",
-    "```",
-    "只写聊天消息、不写结果文件，父会话收不到完成回报。",
-  ].join("\n")
-}
-
 function millis(value: unknown): number {
   if (typeof value === "number") return value
   if (value instanceof Date) return value.getTime()
@@ -178,6 +170,8 @@ function metaOf(info: SessionInfo): HandoffMeta {
     kind: record.kind === "pipeline" ? "pipeline" : record.kind === "handoff" ? "handoff" : undefined,
     at: typeof record.at === "number" ? record.at : undefined,
     tag: typeof record.tag === "string" && record.tag ? record.tag : undefined,
+    fork: record.fork === true ? true : undefined,
+    reportTo: typeof record.reportTo === "string" && record.reportTo ? record.reportTo : undefined,
     result: typeof record.result === "string" && record.result ? record.result : undefined,
   }
 }
@@ -229,9 +223,38 @@ async function resultPathOf(ctx: Plugin.Context, sessionID: string, meta: Handof
   return typeof fallback === "string" && fallback ? fallback : null
 }
 
+async function sessionInfo(ctx: Plugin.Context, sessionID: string): Promise<SessionInfo | undefined> {
+  return (await ctx.session.get({ sessionID }).catch(() => undefined)) as SessionInfo | undefined
+}
+
+async function updateSessionMetadata(
+  ctx: Plugin.Context,
+  sessionID: string,
+  metadata: Record<string, unknown>,
+): Promise<void> {
+  await ctx.session.update({ sessionID, metadata: metadata as SessionMetadata })
+}
+
+async function recordHandoffContinuation(
+  ctx: Plugin.Context,
+  oldSessionID: string,
+  newSessionID: string,
+  at: number,
+): Promise<void> {
+  const old = await sessionInfo(ctx, oldSessionID)
+  if (!old) return
+  if (continuationTarget(old.metadata) === newSessionID) return
+  await updateSessionMetadata(ctx, oldSessionID, applyHandoffContinuation(old.metadata, {
+    from: oldSessionID,
+    to: newSessionID,
+    at,
+  }))
+}
+
 /**
- * 子会话结束 → 给父会话发一条结构化消息。只在结果文件存在（或明确报告缺失）时发；
- * 同一个结果 hash 只发一次，返修后结果文件变化才再次回报。
+ * 旧式派单子会话结束 → 给回报对象发一条结构化消息。fork 分身不回报；
+ * 原回报对象已交棒时转交最新继续会话，并把子会话的 reportTo 改到新路由。
+ * 同一个结果 hash（按目标会话区分）只发一次，返修后结果文件变化才再次回报。
  */
 async function reportHandoff(
   ctx: Plugin.Context,
@@ -239,10 +262,11 @@ async function reportHandoff(
   source: "idle" | "failed" | "interrupted",
   detail?: string,
 ): Promise<void> {
-  const info = (await ctx.session.get({ sessionID }).catch(() => undefined)) as SessionInfo | undefined
+  const info = await sessionInfo(ctx, sessionID)
   if (!info || info.parentID) return
   const meta = metaOf(info)
   if (!meta.parent || meta.parent === sessionID) return
+  if (meta.fork || isForkContinuation(info.metadata)) return
 
   const resultPath = await resultPathOf(ctx, sessionID, meta)
   if (!resultPath) return
@@ -268,7 +292,10 @@ async function reportHandoff(
     if (status === "unknown") status = "needs_review"
   }
 
-  const hash = resultHash([source, detail ?? "", content].join("\0"))
+  const routeStart = meta.reportTo ?? meta.parent
+  const target = await resolveLatestContinuation((id) => sessionInfo(ctx, id), routeStart)
+  const forwarded = target !== meta.parent
+  const hash = resultHash([source, detail ?? "", content, target].join("\0"))
   const key = `handoff-report:${sessionID}`
   const prior = readReport(await ctx.storage.get(key))
   if (prior?.hash === hash) return
@@ -284,20 +311,28 @@ async function reportHandoff(
   const lines = [
     `${header} 子会话「${titleOf(info)}」(${sessionID}) 已结束。`,
     detail ? `原因：${detail}` : "",
+    forwarded ? `原回报对象 ${meta.parent} 已交棒，本回执已转交给最新继续会话 ${target}。` : "",
     `结果文件：${resultPath}`,
     "",
     body,
     "",
-    `父会话：${meta.parent}。请据此决定下一棒；不要重复该子会话的工作。`,
+    `回报对象：${target}。请据此决定下一步；不要重复该子会话的工作。`,
   ].filter(Boolean)
 
   try {
-    await ctx.session.prompt({ sessionID: meta.parent, text: lines.join("\n") })
+    await ctx.session.prompt({ sessionID: target, text: lines.join("\n") })
   } catch (error) {
-    console.error("[handoff] report to parent failed", errorText(error))
+    console.error("[handoff] report to target failed", errorText(error))
     return
   }
-  await ctx.storage.set(key, JSON.stringify({ hash, at: Date.now(), parent: meta.parent, status }))
+  if (forwarded && meta.reportTo !== target) {
+    try {
+      await updateSessionMetadata(ctx, sessionID, withReportRoute(info.metadata, target))
+    } catch (error) {
+      console.error("[handoff] child report route update failed", errorText(error))
+    }
+  }
+  await ctx.storage.set(key, JSON.stringify({ hash, at: Date.now(), parent: target, status }))
 }
 
 /** idle 钩子不覆盖失败 / 中断；这两个事件单独监听，避免失败时父会话永远收不到消息。 */
@@ -326,6 +361,138 @@ async function pumpExecutionEvents(ctx: Plugin.Context, stopped: { value: boolea
 
 function created(info: SessionInfo): number {
   return millis(info.time?.created)
+}
+
+function autoHandoffHost(ctx: Plugin.Context): AutoHandoffHost {
+  return {
+    getSession: async (sessionID) =>
+      (await ctx.session.get({ sessionID }).catch(() => undefined)) as AutoHandoffSession | undefined,
+    createSession: async (input) => {
+      const created = await ctx.session.create({
+        title: input.title,
+        agent: input.agent,
+        ...(input.location ? { location: input.location } : {}),
+        ...(input.metadata ? { metadata: input.metadata } : {}),
+      })
+      return { id: created.id }
+    },
+    promptSession: async (input) => {
+      await ctx.session.prompt({ sessionID: input.sessionID, text: input.text })
+    },
+    updateSession: async (input) => {
+      await ctx.session.update({
+        sessionID: input.sessionID,
+        ...(input.archived !== undefined ? { archived: input.archived } : {}),
+        ...(input.metadata !== undefined ? { metadata: input.metadata as SessionMetadata } : {}),
+      })
+    },
+    removeSession: async (input) => {
+      await ctx.session.remove({ sessionID: input.sessionID })
+    },
+    interruptSession: async (input) => {
+      await ctx.session.interrupt({ sessionID: input.sessionID })
+    },
+    storage: {
+      get: (key) => ctx.storage.get(key),
+      set: (key, value) => ctx.storage.set(key, value),
+      remove: (key) => ctx.storage.remove(key),
+    },
+    now: () => Date.now(),
+    log: (message) => console.log(message),
+    error: (message, cause) => console.error(message, errorText(cause)),
+  }
+}
+
+async function pumpCompactionEvents(
+  ctx: Plugin.Context,
+  stopped: { value: boolean },
+  autoHandoff: AutoHandoffManager,
+): Promise<void> {
+  if (!autoHandoff.enabled) return
+  try {
+    for await (const raw of ctx.event.subscribe({
+      types: ["session.compaction.ended"],
+    })) {
+      if (stopped.value) return
+      const event = raw as unknown as {
+        id?: string
+        type: string
+        data?: { sessionID?: string }
+      }
+      const sessionID = event.data?.sessionID
+      if (!sessionID) continue
+      const { count, counted } = await autoHandoff.handleCompactionEnded(sessionID, event.id)
+      console.log(
+        `[handoff] compaction ${count}/${autoHandoff.threshold} session ${sessionID}${counted ? "" : " (intercepted)"}`,
+      )
+    }
+  } catch (error) {
+    if (!stopped.value) console.error("[handoff] compaction event pump failed", errorText(error))
+  }
+}
+
+async function forwardSubagentReport(ctx: Plugin.Context, info: SubagentJobInfo): Promise<void> {
+  if (info.kind !== "subagent" || typeof info.sessionID !== "string" || typeof info.childSessionID !== "string") return
+  if (!info.status || info.status === "running") return
+  const oldParentID = info.sessionID
+  const childID = info.childSessionID
+  const child = await sessionInfo(ctx, childID)
+  const routeStart = reportToTarget(child?.metadata) ?? oldParentID
+  const target = await resolveLatestContinuation((id) => sessionInfo(ctx, id), routeStart)
+  if (!target || target === oldParentID) return
+
+  const messages = await ctx.session.context({ sessionID: childID }).catch(() => [])
+  const text = lastAssistantText(messages)
+  const body = text || subagentFallbackBody(info.status)
+  const description = info.description?.trim() || info.title?.trim() || "Subagent"
+  const hash = resultHash([info.status, description, body, String(info.time?.completed ?? info.time?.started ?? "")].join("\0"))
+  const key = `handoff-subagent-forward:${childID}`
+  const prior = readReport(await ctx.storage.get(key))
+  if (prior?.hash === hash) return
+
+  const notice = formatSubagentRerouteNotice({
+    oldParentID,
+    targetID: target,
+    childID,
+    status: info.status,
+    description,
+    body,
+  })
+  try {
+    await ctx.session.prompt({ sessionID: target, text: notice })
+  } catch (error) {
+    console.error("[handoff] subagent receipt forward failed", errorText(error))
+    return
+  }
+  if (child && reportToTarget(child.metadata) !== target) {
+    try {
+      await updateSessionMetadata(ctx, childID, withReportRoute(child.metadata, target))
+    } catch (error) {
+      console.error("[handoff] subagent route metadata update failed", errorText(error))
+    }
+  }
+  await ctx.storage.set(key, JSON.stringify({ hash, at: Date.now(), parent: target, status: "done" }))
+}
+
+async function pumpSubagentJobEvents(ctx: Plugin.Context, stopped: { value: boolean }): Promise<void> {
+  try {
+    for await (const raw of ctx.event.subscribe({
+      types: ["experimental.job.updated"],
+    })) {
+      if (stopped.value) return
+      const event = raw as unknown as {
+        type: string
+        data?: { info?: SubagentJobInfo }
+      }
+      const info = event.data?.info
+      if (!info) continue
+      await forwardSubagentReport(ctx, info).catch((error) => {
+        console.error("[handoff] subagent job event failed", errorText(error))
+      })
+    }
+  } catch (error) {
+    if (!stopped.value) console.error("[handoff] job event pump failed", errorText(error))
+  }
 }
 
 function updated(info: SessionInfo): number {
@@ -564,11 +731,11 @@ async function buildFork(ctx: Plugin.Context, sessionID: string, prompt: string)
     title: string
     agent: string
     location?: { directory: string }
-    metadata: { handoff: { parent: string; kind: HandoffKind; at: number } }
+    metadata: { handoff: { parent: string; kind: HandoffKind; at: number; fork: boolean } }
   } = {
     title,
     agent: "build",
-    metadata: { handoff: { parent: sessionID, kind: "handoff", at: Date.now() } },
+    metadata: { handoff: { parent: sessionID, kind: "handoff", at: Date.now(), fork: true } },
   }
   if (parent.location?.directory) createInput.location = { directory: parent.location.directory }
 
@@ -583,7 +750,7 @@ async function buildFork(ctx: Plugin.Context, sessionID: string, prompt: string)
   try {
     await ctx.session.prompt({
       sessionID: created.id,
-      text: `${text}\n\n发起交棒的 session：${sessionID}`,
+      text: `${text}\n\n你是原会话的分叉分身（fork），继续推进工作，不需要向原会话回传完成结果。发起交棒的 session：${sessionID}`,
     })
   } catch (cause) {
     error = errorText(cause)
@@ -800,6 +967,8 @@ export default Plugin.define({
   id: "handoff",
   async setup(ctx) {
     const stopped = { value: false }
+    const config = parseAutoHandoffOptions(ctx.options)
+    const autoHandoff = createAutoHandoffManager(autoHandoffHost(ctx), config)
     let idle: { dispose: () => Promise<void> } | undefined
     try {
       idle = await ctx.session.hook("experimental.idle", async (input) => {
@@ -808,11 +977,27 @@ export default Plugin.define({
         await reportHandoff(ctx, input.sessionID, "idle").catch((error) => {
           console.error("[handoff] idle report failed", errorText(error))
         })
+        await autoHandoff.handoffIfNeeded(input.sessionID).catch((error) => {
+          console.error("[handoff] auto handoff idle check failed", errorText(error))
+        })
       })
     } catch (error) {
       console.error("[handoff] idle hook registration failed", errorText(error))
     }
+    if (config.enabled) {
+      try {
+        await ctx.session.hook("compaction", async (event) => {
+          await autoHandoff.interceptCompaction(event as unknown as AutoHandoffCompactionEvent).catch((error) => {
+            console.error("[handoff] compaction intercept failed", errorText(error))
+          })
+        })
+      } catch (error) {
+        console.error("[handoff] compaction hook registration failed", errorText(error))
+      }
+    }
     void pumpExecutionEvents(ctx, stopped)
+    void pumpCompactionEvents(ctx, stopped, autoHandoff)
+    void pumpSubagentJobEvents(ctx, stopped)
 
     await ctx.rpc.register(Handoff, {
       graph: async (input) => {
@@ -892,12 +1077,14 @@ export default Plugin.define({
           const { sessionID } = input as { sessionID: string }
           const info = (await ctx.session.get({ sessionID }).catch(() => undefined)) as SessionInfo | undefined
           if (!info) throw new Error(`session not found: ${sessionID}`)
+          const compactions = await autoHandoff.readCompactionCount(sessionID).catch(() => 0)
           return {
             content: JSON.stringify({
               sessionID,
               status: statusOf(info),
               outcome: info.outcome ?? null,
               time: info.time ?? {},
+              compactions,
               metadataHandoff: info.metadata?.handoff ?? null,
             }),
           }
@@ -946,26 +1133,28 @@ export default Plugin.define({
             }
           }
           if (prior?.prompted && sessionID) {
+            await recordHandoffContinuation(ctx, context.sessionID, sessionID, Date.now()).catch((error) => {
+              console.error("[handoff] continuation pointer update failed", errorText(error))
+            })
             return { content: `Handoff already started: ${sessionID}` }
           }
 
           let title = prior?.title?.trim() || rawTitle
           let created = false
+          const now = Date.now()
           if (!sessionID) {
-            const parent = (await ctx.session.get({ sessionID: context.sessionID }).catch(() => undefined)) as
-              | SessionInfo
-              | undefined
+            const parent = await sessionInfo(ctx, context.sessionID)
             const generated = args.title?.trim() || !parent ? "" : await generatedTitle(ctx, parent, `${rawTitle}\n\n${md}`)
             title = generated || rawTitle
             const createInput: {
               title: string
               agent: string
               location?: { directory: string }
-              metadata: { handoff: { parent: string; kind: HandoffKind; at: number } }
+              metadata: { handoff: { parent: string; kind: HandoffKind; at: number; fork: boolean } }
             } = {
               title,
               agent: "build",
-              metadata: { handoff: { parent: context.sessionID, kind: "handoff", at: Date.now() } },
+              metadata: { handoff: { parent: context.sessionID, kind: "handoff", at: now, fork: true } },
             }
             if (worktree.startsWith("/")) createInput.location = { directory: worktree }
             try {
@@ -977,42 +1166,43 @@ export default Plugin.define({
             }
           }
 
-          const resultPath = prior?.resultPath ?? resultPathFor(args.handoff, sessionID)
-          const current = (await ctx.session.get({ sessionID }).catch(() => undefined)) as SessionInfo | undefined
-          const currentMeta = current ? metaOf(current) : {}
-          try {
-            await ctx.session.update({
-              sessionID,
-              metadata: {
-                ...(current?.metadata ?? {}),
+          const current = await sessionInfo(ctx, sessionID)
+          if (current) {
+            const rawHandoff = current.metadata?.handoff
+            const existingHandoff =
+              rawHandoff && typeof rawHandoff === "object" ? { ...(rawHandoff as Record<string, unknown>) } : {}
+            const currentMeta = metaOf(current)
+            try {
+              await updateSessionMetadata(ctx, sessionID, {
+                ...(current.metadata ?? {}),
                 handoff: {
-                  ...currentMeta,
+                  ...existingHandoff,
                   parent: currentMeta.parent ?? context.sessionID,
                   kind: currentMeta.kind ?? "handoff",
-                  at: currentMeta.at ?? Date.now(),
-                  result: resultPath,
+                  at: currentMeta.at ?? now,
+                  fork: true,
                 },
-              },
-            })
-          } catch (error) {
-            // 元数据写失败时仍把路径写进 storage，idle 回报可以走 fallback。
-            console.error("[handoff] result metadata update failed", errorText(error))
+              })
+            } catch (error) {
+              console.error("[handoff] fork metadata update failed", errorText(error))
+            }
           }
-          await ctx.storage.set(`handoff-result:${sessionID}`, resultPath)
+          await recordHandoffContinuation(ctx, context.sessionID, sessionID, now).catch((error) => {
+            console.error("[handoff] continuation pointer update failed", errorText(error))
+          })
 
           const state: HandoffState = {
             sessionID,
             prompted: false,
             contentHash: result.hash,
             title,
-            resultPath,
           }
           await ctx.storage.set(key, JSON.stringify(state))
 
           try {
             await ctx.session.prompt({
               sessionID,
-              text: `${handoffText(args.handoff, next, resultPath)}\n\n发起交棒的 session：${context.sessionID}`,
+              text: handoffForkText({ handoff: args.handoff, next, oldSessionID: context.sessionID }),
             })
           } catch (error) {
             const message = errorText(error)
